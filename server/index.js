@@ -7,6 +7,8 @@ import authRoutes from './routes/auth.js';
 import chatRoutes from './routes/chats.js';
 import aiRoutes from './routes/ai.js';
 import fileRoutes from './routes/files.js';
+import shareRoutes, { renderSharePage } from './routes/share.js';
+import voiceRoutes from './routes/voice.js';
 
 const app = express();
 app.disable('x-powered-by');
@@ -39,6 +41,16 @@ app.use('/api/auth', authRoutes);
 app.use('/api', chatRoutes);
 app.use('/api', aiRoutes);
 app.use('/api', fileRoutes);
+app.use('/api', voiceRoutes);
+app.use('/api', shareRoutes);
+
+// Public share pages render on the server so they open on any phone without an account.
+app.get('/s/:shareId', (req, res) => {
+  const html = renderSharePage(req.params.shareId);
+  if (!html) return res.status(404).type('text/plain').send('Bu paylaşım bağlantısı geçersiz veya kaldırılmış.');
+  res.setHeader('Cache-Control', 'no-store');
+  res.type('html').send(html);
+});
 app.use('/api', (req, res) => {
   res.status(404).json({ error: 'not_found', message: 'Unknown API endpoint.' });
 });
