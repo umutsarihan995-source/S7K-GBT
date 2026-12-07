@@ -339,6 +339,11 @@ const MUSIC_DEFAULT_SECONDS = 30;
 // The provider accepts a long duration in one call, so a single direct request is the
 // primary path; continuation is only used when the returned audio is really shorter.
 const MUSIC_SEGMENT_SECONDS = Math.min(Math.max(Number(process.env.MUSIC_SEGMENT_SECONDS) || MUSIC_MAX_SECONDS, 10), MUSIC_MAX_SECONDS);
+// MusicGen can only generate ~30s per call when it continues from input audio, because the
+// input clip counts toward that window. So a continuation segment uses a short tail as its
+// prompt and asks for the remainder of the window.
+const MUSIC_CONTINUATION_TAIL_SECONDS = 10;
+const MUSIC_CONTINUATION_SECONDS = 20;
 const MUSIC_TOTAL_DEADLINE_MS = Math.min(Math.max(Number(process.env.MUSIC_TOTAL_DEADLINE_MS) || 300_000, 60_000), 540_000);
 
 export function normaliseMusicDuration(value) {
@@ -407,6 +412,16 @@ async function runMusicPrediction({ key, model, input, deadline, segmentIndex })
   return Buffer.from(await audio.arrayBuffer());
 }
 
+/** Cuts the last seconds of a track so the provider can continue from that tail. */
+async function tailClip(file, outPath, seconds) {
+  await execFileAsync(
+    'ffmpeg',
+    ['-y', '-v', 'error', '-sseof', `-${seconds}`, '-i', file, '-c:a', 'libmp3lame', '-q:a', '4', outPath],
+    { timeout: 60_000 },
+  );
+  return outPath;
+}
+
 /** Publishes a clip so the provider can continue from it. */
 async function uploadForContinuation(key, buffer, mime) {
   const form = new FormData();
@@ -439,7 +454,10 @@ export async function generateMusic({ prompt, duration = MUSIC_DEFAULT_SECONDS }
     let remaining = requestedSeconds;
     let continuationUrl = null;
     while (remaining > 0) {
-      const length = Math.min(MUSIC_SEGMENT_SECONDS, remaining);
+      const direct = segments.length === 0;
+      const length = direct
+        ? Math.min(MUSIC_SEGMENT_SECONDS, remaining)
+        : Math.min(MUSIC_CONTINUATION_SECONDS, remaining);
       const input = {
         prompt,
         duration: length,
@@ -474,7 +492,8 @@ export async function generateMusic({ prompt, duration = MUSIC_DEFAULT_SECONDS }
       if (remaining <= 0.5) break;
       if (segments.length >= 8) break;
       try {
-        continuationUrl = await uploadForContinuation(c.musicKey, buffer, 'audio/mpeg');
+        const tail = await tailClip(file, path.join(dir, `tail-${segments.length}.mp3`), MUSIC_CONTINUATION_TAIL_SECONDS);
+        continuationUrl = await uploadForContinuation(c.musicKey, await fs.promises.readFile(tail), 'audio/mpeg');
       } catch {
         break; // the provider cannot continue from this clip, so the track stays at its real length
       }
