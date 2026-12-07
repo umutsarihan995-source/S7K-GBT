@@ -1,4 +1,13 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
 const GROQ_BASE = process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1';
+const REPLICATE_BASE = process.env.REPLICATE_BASE_URL || 'https://api.replicate.com/v1';
 
 export class AppError extends Error {
   constructor(status, code, message, detail) {
@@ -22,6 +31,8 @@ export function config() {
     imageModel: process.env.IMAGE_MODEL || 'gpt-image-1',
     musicKey: process.env.MUSIC_API_KEY || '',
     musicModel: process.env.MUSIC_MODEL || 'meta/musicgen',
+    musicMaxSeconds: MUSIC_MAX_SECONDS,
+    musicSegmentSeconds: MUSIC_SEGMENT_SECONDS,
   };
 }
 
@@ -31,6 +42,7 @@ export function providerStatus() {
     groq: Boolean(c.groqKey),
     image: Boolean(c.imageKey),
     music: Boolean(c.musicKey),
+    musicMaxSeconds: c.musicMaxSeconds,
     models: {
       chat: c.chatModel,
       vision: c.visionModel,
