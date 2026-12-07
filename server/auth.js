@@ -89,6 +89,7 @@ export function publicUser(row) {
     theme: row.theme || 'light',
     persona: row.persona || '',
     voice: row.voice || '',
+    background: row.background || '',
     createdAt: row.created_at,
   };
 }

@@ -239,6 +239,30 @@ export async function transcribeAudio({ buffer, mime, filename, language }) {
   return { text: (data.text || '').trim(), language: data.language || detectLanguage(data.text || '') };
 }
 
+/**
+ * Curated PlayAI voices exposed to the UI. Groq's PlayAI TTS model speaks English;
+ * for Turkish/German the client uses the device speech engine instead of faking it.
+ */
+export function voiceCatalog() {
+  const c = config();
+  return {
+    available: Boolean(c.groqKey),
+    provider: 'groq-playai',
+    model: c.ttsModel,
+    defaultVoice: c.ttsVoice,
+    languages: ['en'],
+    voices: [
+      { id: 'Fritz-PlayAI', label: 'Fritz', tone: 'energetic', gender: 'male' },
+      { id: 'Diana-PlayAI', label: 'Diana', tone: 'friendly', gender: 'female' },
+      { id: 'Celeste-PlayAI', label: 'Celeste', tone: 'warm', gender: 'female' },
+      { id: 'Arista-PlayAI', label: 'Arista', tone: 'clear', gender: 'female' },
+      { id: 'Mitch-PlayAI', label: 'Mitch', tone: 'calm', gender: 'male' },
+      { id: 'Atlas-PlayAI', label: 'Atlas', tone: 'deep', gender: 'male' },
+      { id: 'Judy-PlayAI', label: 'Judy', tone: 'bright', gender: 'female' },
+    ],
+  };
+}
+
 export async function speak(text, voice) {
   const c = config();
   if (!c.groqKey) throw new AppError(503, 'groq_not_configured', 'Speech output needs GROQ_API_KEY in Settings → Environment variables.');

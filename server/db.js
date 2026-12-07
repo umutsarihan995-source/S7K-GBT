@@ -93,6 +93,33 @@ CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id);
 CREATE INDEX IF NOT EXISTS idx_chats_user ON chats(user_id);
 `);
 
+// ---- Lightweight migrations for existing databases ----
+function ensureColumn(table, column, definition) {
+  const stmt = db.prepare(`PRAGMA table_info(${table})`);
+  const columns = [];
+  try {
+    while (stmt.step()) columns.push(stmt.getAsObject().name);
+  } finally {
+    stmt.free();
+  }
+  if (!columns.includes(column)) db.run(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
+}
+
+ensureColumn('users', 'background', 'background TEXT');
+ensureColumn('chats', 'pinned', 'pinned INTEGER NOT NULL DEFAULT 0');
+ensureColumn('chats', 'lock_hash', 'lock_hash TEXT');
+ensureColumn('chats', 'share_id', 'share_id TEXT');
+
+db.run(`
+CREATE TABLE IF NOT EXISTS chat_unlocks (
+  token_hash TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chats_share ON chats(share_id);
+`);
+
 let saveTimer = null;
 
 function writeNow() {
