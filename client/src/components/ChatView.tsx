@@ -490,13 +490,24 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
             </div>
           )}
 
-          {messages.map((message) => (
+          {messages.map((message, index) => (
             <div
               key={message.id}
               id={`msg-${message.id}`}
               className={`msg-anchor ${highlightId === message.id ? 'hl' : ''}`}
             >
-              <MessageBubble message={message} onSpeak={speakAloud} />
+              <MessageBubble
+                message={message}
+                onSpeak={speakAloud}
+                onRegenerate={
+                  mode === 'image' && message.role === 'assistant' && message.attachments?.some((item) => item.kind === 'image')
+                    ? () => {
+                        const prior = [...messages.slice(0, index)].reverse().find((item) => item.role === 'user' && item.content);
+                        if (prior) void send(prior.content);
+                      }
+                    : undefined
+                }
+              />
             </div>
           ))}
 
@@ -635,7 +646,8 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
               className={`send-btn ${sending ? 'stop' : ''}`}
               onClick={() => (sending ? stopStreaming() : void send())}
               disabled={!sending && !input.trim() && attachments.length === 0}
-              aria-label={sending ? t('chat.stop') : t('chat.send')}
+              aria-label={sending ? t('chat.stop') : mode === 'image' ? t('chat.generateImage') : t('chat.send')}
+              title={sending ? t('chat.stop') : mode === 'image' ? t('chat.generateImage') : t('chat.send')}
             >
               {sending ? <I.IconStop size={18} /> : <I.IconSend size={18} />}
             </button>
@@ -676,11 +688,19 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
               )}
 
               {mode === 'image' && (
-                <select className="select" value={imageSize} onChange={(event) => setImageSize(event.target.value)}>
-                  <option value="1024x1024">{t('chat.square')}</option>
-                  <option value="1024x1536">{t('chat.portrait')}</option>
-                  <option value="1536x1024">{t('chat.landscape')}</option>
-                </select>
+                <>
+                  <button
+                    className="btn-icon"
+                    onClick={() => fileRef.current?.click()}
+                    aria-label={t('chat.attach')}
+                    title={t('chat.attach')}
+                  >
+                    <I.IconImage />
+                  </button>
+                  <span style={{ flex: 1, minWidth: 0, fontSize: 12, lineHeight: 1.25, opacity: 0.72 }}>
+                    {attachments.some((file) => file.kind === 'image') ? t('chat.editHint') : t('chat.imagePrompt')}
+                  </span>
+                </>
               )}
 
               {mode === 'music' && (
