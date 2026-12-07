@@ -15,6 +15,7 @@ import {
   groqChatStream,
   groqDiagnostics,
   providerStatus,
+  resolveGroqModel,
   speak,
   transcribeAudio,
 } from '../ai.js';
@@ -212,7 +213,7 @@ router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), asyn
       }
     }
 
-    const model = images.length ? config().visionModel : config().chatModel;
+    const model = await resolveGroqModel(images.length ? 'vision' : 'chat');
     const controller = new AbortController();
     let clientGone = false;
     // Watch the response, not the request: Node emits 'close' on the request as
@@ -302,7 +303,10 @@ router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), asyn
 });
 
 router.get('/diagnostics', async (_req, res) => {
-  res.json({ groq: await groqDiagnostics(), providers: providerStatus() });
+  res.json({
+    groq: { ...(await groqDiagnostics()), resolvedChatModel: await resolveGroqModel('chat') },
+    providers: providerStatus(),
+  });
 });
 
 router.post('/voice/transcribe', rateLimit({ key: 'stt', max: 40, windowMs: 60_000 }), audioUpload.single('audio'), async (req, res) => {

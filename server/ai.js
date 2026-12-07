@@ -103,6 +103,62 @@ async function groqFetch(path, init) {
   return fetch(`${GROQ_BASE}${path}`, init);
 }
 
+const MODEL_CACHE_TTL = 5 * 60_000;
+let modelCache = { at: 0, ids: [] };
+
+async function availableModelIds() {
+  if (modelCache.ids.length && Date.now() - modelCache.at < MODEL_CACHE_TTL) return modelCache.ids;
+  const c = config();
+  if (!c.groqKey) return [];
+  try {
+    const res = await fetch(`${GROQ_BASE}/models`, {
+      headers: { Authorization: `Bearer ${c.groqKey}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return modelCache.ids;
+    const json = await res.json();
+    const ids = Array.isArray(json?.data) ? json.data.map((m) => m?.id).filter(Boolean) : [];
+    if (ids.length) modelCache = { at: Date.now(), ids };
+    return ids;
+  } catch {
+    return modelCache.ids;
+  }
+}
+
+const CHAT_PREFERENCES = [
+  'llama-3.3-70b-versatile',
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'llama-3.1-8b-instant',
+  'qwen/qwen3-32b',
+  'moonshotai/kimi-k2-instruct',
+  'gemma2-9b-it',
+];
+
+const VISION_PREFERENCES = [
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'llama-3.2-90b-vision-preview',
+  'llama-3.2-11b-vision-preview',
+];
+
+/** Pick a model id this account can actually use, so a retired id never breaks chat. */
+export async function resolveGroqModel(kind = 'chat') {
+  const c = config();
+  const configured = kind === 'vision' ? c.visionModel : c.chatModel;
+  const ids = await availableModelIds();
+  if (!ids.length) return configured;
+  if (ids.includes(configured)) return configured;
+  const prefs = kind === 'vision' ? VISION_PREFERENCES : CHAT_PREFERENCES;
+  for (const candidate of prefs) {
+    if (ids.includes(candidate)) return candidate;
+  }
+  const usable = ids.filter((id) => !/whisper|tts|guard|audio/i.test(id));
+  const pattern =
+    kind === 'vision' ? /vision|scout|maverick|llama-4/i : /llama|gpt-oss|qwen|mixtral|gemma|kimi/i;
+  return usable.find((id) => pattern.test(id)) || usable[0] || configured;
+}
+
 export async function groqDiagnostics() {
   const c = config();
   if (!c.groqKey) return { configured: false };
