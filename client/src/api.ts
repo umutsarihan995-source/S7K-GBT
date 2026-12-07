@@ -9,6 +9,7 @@ export interface User {
   theme: Theme;
   persona: string;
   voice: string;
+  background: string;
   createdAt: string;
 }
 
@@ -48,10 +49,39 @@ export interface Chat {
   title: string;
   projectId: string | null;
   archived: boolean;
+  pinned: boolean;
+  locked: boolean;
+  shareId: string | null;
   createdAt: string;
   updatedAt: string;
   preview?: string;
   messageCount?: number;
+}
+
+export interface ChatFile {
+  id: string;
+  name: string;
+  kind: string;
+  mime: string;
+  url: string;
+  messageId: string;
+  createdAt: string;
+}
+
+export interface VoiceOption {
+  id: string;
+  label: string;
+  tone: string;
+  gender: string;
+}
+
+export interface VoiceCatalog {
+  available: boolean;
+  provider: string;
+  model: string;
+  defaultVoice: string;
+  languages: string[];
+  voices: VoiceOption[];
 }
 
 export interface Project {
@@ -226,10 +256,46 @@ export const api = {
   },
   createChat: (payload: { title?: string; projectId?: string | null }) =>
     request<{ chat: Chat }>('/api/chats', { method: 'POST', body: JSON.stringify(payload) }),
-  getChat: (chatId: string) => request<{ chat: Chat; messages: Message[] }>(`/api/chats/${chatId}`),
+  getChat: (chatId: string, unlockToken?: string | null) =>
+    request<{ chat: Chat; messages: Message[] }>(
+      `/api/chats/${chatId}`,
+      unlockToken ? { headers: { 'x-chat-unlock': unlockToken } } : {},
+    ),
   patchChat: (chatId: string, payload: { title?: string; archived?: boolean }) =>
     request<{ chat: Chat }>(`/api/chats/${chatId}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteChat: (chatId: string) => request<{ ok: boolean }>(`/api/chats/${chatId}`, { method: 'DELETE' }),
+
+  pinChat: (chatId: string, pinned?: boolean) =>
+    request<{ chat: Chat }>(`/api/chats/${chatId}/pin`, {
+      method: 'POST',
+      body: JSON.stringify(pinned === undefined ? {} : { pinned }),
+    }),
+  lockChat: (chatId: string, password: string) =>
+    request<{ chat: Chat; unlockToken: string }>(`/api/chats/${chatId}/lock`, {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  unlockChat: (chatId: string, password: string) =>
+    request<{ chat: Chat; unlockToken: string | null }>(`/api/chats/${chatId}/unlock`, {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  removeLock: (chatId: string, password: string) =>
+    request<{ chat: Chat }>(`/api/chats/${chatId}/lock/remove`, {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  shareChat: (chatId: string) =>
+    request<{ shareId: string; path: string; messages: number }>(`/api/chats/${chatId}/share`, { method: 'POST' }),
+  unshareChat: (chatId: string) => request<{ ok: boolean }>(`/api/chats/${chatId}/share`, { method: 'DELETE' }),
+  chatFiles: (chatId: string) => request<{ files: ChatFile[] }>(`/api/chats/${chatId}/files`),
+  setBackground: (background: string) =>
+    request<{ background: string }>('/api/preferences/background', {
+      method: 'PATCH',
+      body: JSON.stringify({ background }),
+    }),
+
+  voices: () => request<VoiceCatalog>('/api/voice/voices'),
 
   projects: () => request<{ projects: Project[] }>('/api/projects'),
   createProject: (payload: { name: string; instructions?: string }) =>
@@ -263,14 +329,14 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  tts: async (text: string, voice?: string): Promise<Blob> => {
+  tts: async (text: string, voice?: string, language?: string): Promise<Blob> => {
     let res: Response;
     try {
       res = await fetch('/api/voice/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
-        body: JSON.stringify({ text, voice }),
+        body: JSON.stringify({ text, voice, language }),
       });
     } catch {
       throw new ApiError('Network error', 'network', 0);
