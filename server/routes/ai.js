@@ -214,7 +214,9 @@ router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), asyn
     const model = images.length ? config().visionModel : config().chatModel;
     const controller = new AbortController();
     let clientGone = false;
-    req.on('close', () => {
+    // Watch the response, not the request: Node emits 'close' on the request as
+    // soon as the body has been consumed, which would abort every reply.
+    res.on('close', () => {
       if (!res.writableEnded) {
         clientGone = true;
         controller.abort();
