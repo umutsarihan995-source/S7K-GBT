@@ -324,42 +324,180 @@ export async function generateImage({ prompt, size = '1024x1024' }) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function generateMusic({ prompt, duration = 15 }) {
-  const c = config();
-  if (!c.musicKey) {
-    throw new AppError(503, 'music_not_configured', 'Music generation is not connected. Add MUSIC_API_KEY (a Replicate API token) in Settings → Environment variables.');
+/**
+ * Music generation is served by Replicate (https://replicate.com) running Meta's
+ * MusicGen model. MUSIC_API_KEY must hold a Replicate API token.
+ *
+ * The model generates one clip per prediction, so anything longer than a single
+ * clip is produced by chaining predictions with MusicGen's `continuation` input
+ * and joining the real audio. The returned `seconds` value is measured from the
+ * produced file, never assumed from the requested duration.
+ */
+export const MUSIC_MIN_SECONDS = 5;
+export const MUSIC_MAX_SECONDS = 180;
+const MUSIC_DEFAULT_SECONDS = 30;
+const MUSIC_SEGMENT_SECONDS = Math.min(Math.max(Number(process.env.MUSIC_SEGMENT_SECONDS) || 90, 10), 120);
+const MUSIC_TOTAL_DEADLINE_MS = Math.min(Math.max(Number(process.env.MUSIC_TOTAL_DEADLINE_MS) || 300_000, 60_000), 540_000);
+
+export function normaliseMusicDuration(value) {
+  const requested = Math.round(Number(value));
+  if (!Number.isFinite(requested) || requested <= 0) return MUSIC_DEFAULT_SECONDS;
+  return Math.min(Math.max(requested, MUSIC_MIN_SECONDS), MUSIC_MAX_SECONDS);
+}
+
+/** Real duration of an audio file, read with ffprobe. Null when it cannot be measured. */
+export async function measureAudioSeconds(filePath) {
+  const { stdout } = await execFileAsync(
+    'ffprobe',
+    ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', filePath],
+    { timeout: 30_000 },
+  );
+  const seconds = Number.parseFloat(String(stdout).trim());
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
+}
+
+/** Joins audio segments into one file so an extended track is a single real recording. */
+export async function concatAudioFiles(files, outPath) {
+  const listPath = `${outPath}.txt`;
+  await fs.promises.writeFile(listPath, files.map((file) => `file '${file.replace(/'/g, "'\\''")}'`).join('\n'));
+  try {
+    await execFileAsync('ffmpeg', ['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', listPath, '-c', 'copy', outPath], { timeout: 120_000 });
+  } catch {
+    await execFileAsync('ffmpeg', ['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', listPath, '-c:a', 'libmp3lame', '-q:a', '2', outPath], { timeout: 180_000 });
   }
-  const seconds = Math.min(Math.max(Number(duration) || 15, 5), 30);
-  const create = await fetch(`https://api.replicate.com/v1/models/${c.musicModel}/predictions`, {
+  return outPath;
+}
+
+async function runMusicPrediction({ key, model, input, deadline, segmentIndex }) {
+  const create = await fetch(`${REPLICATE_BASE}/models/${model}/predictions`, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${c.musicKey}`,
+      Authorization: `Bearer ${key}`,
       'Content-Type': 'application/json',
       Prefer: 'wait=60',
     },
-    body: JSON.stringify({
-      input: { prompt, duration: seconds, output_format: 'mp3', normalization: 'peak', model_version: 'stereo-large' },
-    }),
+    body: JSON.stringify({ input }),
   });
   let data = await create.json().catch(() => ({}));
   if (!create.ok) {
     const msg = data?.detail || data?.error || JSON.stringify(data).slice(0, 220);
     throw new AppError(502, 'music_failed', `Music provider error (${create.status}): ${msg}`);
   }
-  const deadline = Date.now() + 90_000;
-  while (data.status && ['starting', 'processing'].includes(data.status) && Date.now() < deadline) {
-    await sleep(2500);
-    const poll = await fetch(`https://api.replicate.com/v1/predictions/${data.id}`, {
-      headers: { Authorization: `Bearer ${c.musicKey}` },
+  while (data.status && ['starting', 'processing'].includes(data.status)) {
+    if (Date.now() > deadline) break;
+    await sleep(3000);
+    const poll = await fetch(`${REPLICATE_BASE}/predictions/${data.id}`, {
+      headers: { Authorization: `Bearer ${key}` },
     });
     data = await poll.json().catch(() => ({}));
   }
   if (data.status !== 'succeeded') {
-    throw new AppError(504, 'music_failed', `Music generation did not finish (status: ${data.status || 'unknown'}). ${String(data.error || '').slice(0, 200)}`);
+    throw new AppError(
+      504,
+      'music_failed',
+      `Music clip ${segmentIndex + 1} did not finish (status: ${data.status || 'unknown'}). ${String(data.error || '').slice(0, 200)}`,
+    );
   }
-  const url = Array.isArray(data.output) ? data.output[0] : data.output;
-  if (!url) throw new AppError(502, 'music_failed', 'The music provider returned no audio file.');
-  const audio = await fetch(url);
+  const output = Array.isArray(data.output) ? data.output[data.output.length - 1] : data.output;
+  if (!output) throw new AppError(502, 'music_failed', 'The music provider returned no audio file.');
+  const audio = await fetch(output);
   if (!audio.ok) throw new AppError(502, 'music_failed', 'Could not download the generated track.');
-  return { buffer: Buffer.from(await audio.arrayBuffer()), mime: audio.headers.get('content-type') || 'audio/mpeg', seconds };
+  return Buffer.from(await audio.arrayBuffer());
+}
+
+/** Publishes a clip so the provider can continue from it. */
+async function uploadForContinuation(key, buffer, mime) {
+  const form = new FormData();
+  form.append('content', new Blob([buffer], { type: mime }), 'segment.mp3');
+  const res = await fetch(`${REPLICATE_BASE}/files`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}` },
+    body: form,
+  });
+  const data = await res.json().catch(() => ({}));
+  const url = data?.urls?.get || data?.url || null;
+  if (!res.ok || !url) throw new Error(data?.detail || `continuation upload failed (${res.status})`);
+  return url;
+}
+
+export async function generateMusic({ prompt, duration = MUSIC_DEFAULT_SECONDS }) {
+  const c = config();
+  if (!c.musicKey) {
+    throw new AppError(
+      503,
+      'music_not_configured',
+      'Music generation is not connected. Add MUSIC_API_KEY (a Replicate API token from https://replicate.com/account/api-tokens) in Settings → Environment variables.',
+    );
+  }
+  const requestedSeconds = normaliseMusicDuration(duration);
+  const deadline = Date.now() + MUSIC_TOTAL_DEADLINE_MS;
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 's7kgbt-music-'));
+  try {
+    const segments = [];
+    let remaining = requestedSeconds;
+    let continuationUrl = null;
+    while (remaining > 0) {
+      const length = Math.min(MUSIC_SEGMENT_SECONDS, remaining);
+      const input = {
+        prompt,
+        duration: length,
+        output_format: 'mp3',
+        normalization: 'peak',
+        model_version: 'stereo-large',
+      };
+      if (continuationUrl) {
+        input.input_audio = continuationUrl;
+        input.continuation = true;
+      }
+      let buffer;
+      try {
+        buffer = await runMusicPrediction({
+          key: c.musicKey,
+          model: c.musicModel,
+          input,
+          deadline,
+          segmentIndex: segments.length,
+        });
+      } catch (error) {
+        if (!segments.length) throw error;
+        break; // keep the audio that really exists instead of claiming a longer track
+      }
+      const file = path.join(dir, `segment-${segments.length}.mp3`);
+      await fs.promises.writeFile(file, buffer);
+      segments.push(file);
+      remaining -= length;
+      if (remaining <= 0) break;
+      try {
+        continuationUrl = await uploadForContinuation(c.musicKey, buffer, 'audio/mpeg');
+      } catch {
+        break; // the provider cannot continue from this clip, so the track stays at its real length
+      }
+    }
+
+    const outPath = path.join(dir, 'track.mp3');
+    let finalPath = segments[0];
+    if (segments.length > 1) {
+      try {
+        finalPath = await concatAudioFiles(segments, outPath);
+      } catch {
+        finalPath = segments[0]; // no join tool: return one real clip and report its measured length
+      }
+    }
+    const buffer = await fs.promises.readFile(finalPath);
+    const seconds = await measureAudioSeconds(finalPath).catch(() => null);
+    const joined = finalPath === outPath;
+    return {
+      buffer,
+      mime: 'audio/mpeg',
+      seconds,
+      requestedSeconds,
+      segments: joined ? segments.length : 1,
+      extended: joined && segments.length > 1,
+      measured: seconds !== null,
+      provider: 'replicate',
+      model: c.musicModel,
+    };
+  } finally {
+    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
 }
