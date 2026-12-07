@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { ROOT } from './db.js';
-import { AppError } from './ai.js';
+import { AppError, providerStatus } from './ai.js';
 import authRoutes from './routes/auth.js';
 import chatRoutes from './routes/chats.js';
 import aiRoutes from './routes/ai.js';
@@ -35,6 +35,13 @@ app.use('/api', (req, res, next) => {
 
 app.get('/api/health', (req, res) => {
   res.json({ ok: true, service: 's7kgbt', time: new Date().toISOString() });
+});
+
+// Public provider status (no secrets, only booleans/models). Registered here because the
+// routers below mount requireAuth at the router level, which would otherwise answer 401
+// before this route is ever reached.
+app.get('/api/config', (req, res) => {
+  res.json({ providers: providerStatus() });
 });
 
 app.use('/api/auth', authRoutes);
