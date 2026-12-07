@@ -388,6 +388,22 @@ async function runMusicPrediction({ key, model, input, deadline, segmentIndex })
   let data = await create.json().catch(() => ({}));
   if (!create.ok) {
     const msg = data?.detail || data?.error || JSON.stringify(data).slice(0, 220);
+    // A rejected token or exhausted credit is a configuration problem the user can fix,
+    // so it gets its own actionable code instead of a generic provider failure.
+    if (create.status === 401 || create.status === 403) {
+      throw new AppError(
+        503,
+        'music_auth_failed',
+        `Music provider rejected the API token (${create.status}): ${msg}. Create a new Replicate token at https://replicate.com/account/api-tokens and save it as MUSIC_API_KEY.`,
+      );
+    }
+    if (create.status === 402) {
+      throw new AppError(
+        503,
+        'music_billing',
+        `Music provider reports no remaining credit (402): ${msg}. Add billing or credit to your Replicate account, then try again.`,
+      );
+    }
     throw new AppError(502, 'music_failed', `Music provider error (${create.status}): ${msg}`);
   }
   while (data.status && ['starting', 'processing'].includes(data.status)) {
@@ -420,6 +436,37 @@ async function tailClip(file, outPath, seconds) {
     { timeout: 60_000 },
   );
   return outPath;
+}
+
+/**
+ * Reports whether the configured music token is actually accepted by the provider, without
+ * ever returning the token itself. Used by /api/diagnostics so a rejected key is visible
+ * as an actionable message instead of a generic failure.
+ */
+export async function musicDiagnostics() {
+  const c = config();
+  if (!c.musicKey) {
+    return { configured: false, reachable: false, model: c.musicModel, detail: 'MUSIC_API_KEY is not set.' };
+  }
+  try {
+    const res = await fetch(`${REPLICATE_BASE}/account`, {
+      headers: { Authorization: `Bearer ${c.musicKey}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      return { configured: true, reachable: true, status: res.status, model: c.musicModel, account: data?.username || null };
+    }
+    return {
+      configured: true,
+      reachable: false,
+      status: res.status,
+      model: c.musicModel,
+      detail: String(data?.detail || data?.title || data?.error || '').slice(0, 200) || `Provider answered ${res.status}.`,
+    };
+  } catch (error) {
+    return { configured: true, reachable: false, status: null, model: c.musicModel, detail: String(error?.message || error).slice(0, 200) };
+  }
 }
 
 /** Publishes a clip so the provider can continue from it. */

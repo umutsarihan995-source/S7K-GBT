@@ -12,6 +12,7 @@ import {
   detectLanguage,
   generateImage,
   generateMusic,
+  musicDiagnostics,
   groqChatStream,
   groqDiagnostics,
   providerStatus,
@@ -340,6 +341,7 @@ router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), asyn
 router.get('/diagnostics', async (_req, res) => {
   res.json({
     groq: { ...(await groqDiagnostics()), resolvedChatModel: await resolveGroqModel('chat') },
+    music: await musicDiagnostics(),
     providers: providerStatus(),
   });
 });
