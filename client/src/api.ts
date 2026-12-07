@@ -250,6 +250,7 @@ export const api = {
   },
 
   transcribe: async (blob: Blob, language?: string): Promise<{ text: string; language: string }> => {
+    const form = new FormData();
     form.append('audio', blob, 'voice.webm');
     if (language && language !== 'auto') form.append('language', language);
     return request<{ text: string; language: string }>('/api/voice/transcribe', { method: 'POST', body: form });
