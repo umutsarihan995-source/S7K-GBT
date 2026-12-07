@@ -27,8 +27,10 @@ export function config() {
     ttsModel: process.env.GROQ_TTS_MODEL || 'playai-tts',
     ttsVoice: process.env.GROQ_TTS_VOICE || 'Fritz-PlayAI',
     imageKey: process.env.IMAGE_API_KEY || '',
-    imageUrl: (process.env.IMAGE_API_URL || 'https://api.openai.com/v1').replace(/\/+$/, ''),
-    imageModel: process.env.IMAGE_MODEL || 'gpt-image-1',
+    imageAccountId: (process.env.IMAGE_ACCOUNT_ID || '').trim(),
+    imageUrl: (process.env.IMAGE_API_URL || 'https://api.cloudflare.com/client/v4').replace(/\/+$/, ''),
+    imageModel: process.env.IMAGE_MODEL || '@cf/black-forest-labs/flux-1-schnell',
+    imageEditModel: process.env.IMAGE_EDIT_MODEL || '@cf/black-forest-labs/flux-2-klein-4b',
     musicKey: process.env.MUSIC_API_KEY || '',
     musicModel: process.env.MUSIC_MODEL || 'meta/musicgen',
     musicMaxSeconds: MUSIC_MAX_SECONDS,
@@ -41,6 +43,7 @@ export function providerStatus() {
   return {
     groq: Boolean(c.groqKey),
     image: Boolean(c.imageKey),
+    imageEdit: Boolean(c.imageKey),
     music: Boolean(c.musicKey),
     musicMaxSeconds: c.musicMaxSeconds,
     models: {
@@ -49,6 +52,7 @@ export function providerStatus() {
       transcription: c.sttModel,
       speech: c.ttsModel,
       image: c.imageModel,
+      imageEdit: c.imageEditModel,
       music: c.musicModel,
     },
   };
