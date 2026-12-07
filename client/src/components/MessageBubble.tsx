@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { Attachment, Message } from '../api';
 import { useApp } from '../context';
 import { renderMarkdown } from '../markdown';
-import { IconCopy, IconDownload, IconFile, IconVolume } from './icons';
+import { IconCopy, IconDownload, IconFile, IconSparkle, IconVolume } from './icons';
 
 function AttachmentView({ attachment }: { attachment: Attachment }) {
   const app = useApp();
@@ -41,7 +41,15 @@ function AttachmentView({ attachment }: { attachment: Attachment }) {
   );
 }
 
-export default function MessageBubble({ message, onSpeak }: { message: Message; onSpeak?: (text: string) => void }) {
+export default function MessageBubble({
+  message,
+  onSpeak,
+  onRegenerate,
+}: {
+  message: Message;
+  onSpeak?: (text: string) => void;
+  onRegenerate?: () => void;
+}) {
   const app = useApp();
   const { t } = app;
   const [copied, setCopied] = useState(false);
@@ -84,6 +92,11 @@ export default function MessageBubble({ message, onSpeak }: { message: Message; 
             {onSpeak && (
               <button className="btn btn-sm btn-ghost" onClick={() => onSpeak(message.content)}>
                 <IconVolume size={14} /> {t('chat.speak')}
+              </button>
+            )}
+            {onRegenerate && (
+              <button className="btn btn-sm btn-ghost" onClick={onRegenerate}>
+                <IconSparkle size={14} /> {t('chat.regenerate')}
               </button>
             )}
           </div>
