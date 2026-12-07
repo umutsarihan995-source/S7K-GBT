@@ -51,12 +51,14 @@ async function call(pathname, { method = 'GET', body, auth = true } = {}) {
     if (pair.includes('=')) cookie = pair;
   }
   let data = null;
+  let raw = '';
   try {
-    data = await res.json();
+    raw = await res.text();
+    data = raw ? JSON.parse(raw) : null;
   } catch {
     data = null;
   }
-  return { status: res.status, data };
+  return { status: res.status, data, raw };
 }
 
 async function measure(filePath) {
@@ -94,7 +96,7 @@ if (register.status === 201) {
     body: { mode: 'music', message: 'calm ambient piano', duration: requestedDuration },
   });
   const elapsed = Math.round((Date.now() - started) / 1000);
-  check('music request succeeded', gen.status === 200, `status ${gen.status} ${JSON.stringify(gen.data)?.slice(0, 300)}`);
+  check('music request succeeded', gen.status === 200, `status ${gen.status} after ${elapsed}s; body: ${String(gen.raw || '').slice(0, 240)}`);
 
   const attachment = gen.data?.assistantMessage?.attachments?.[0];
   check('reply carries a generated audio attachment', attachment?.kind === 'music' && typeof attachment?.url === 'string', JSON.stringify(attachment));
