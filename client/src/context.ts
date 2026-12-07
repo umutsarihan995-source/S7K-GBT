@@ -21,7 +21,10 @@ export interface AppContextValue {
   openChat: (id: string | null, projectId?: string | null) => void;
   newChat: (projectId?: string | null) => void;
   projectId: string | null;
+  view: View;
   go: (view: View) => void;
+  signOut: () => Promise<void>;
+  startPrompt: (text: string) => void;
   toast: (message: string, kind?: 'error' | 'success') => void;
   errorText: (err: unknown) => string;
 }
