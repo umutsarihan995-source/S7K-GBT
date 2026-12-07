@@ -124,7 +124,11 @@ try {
   const share = await api(`/api/chats/${chatId}/share`, { method: 'POST', body: {} });
   check('share link created', typeof share.data?.shareId === 'string');
   const publicShare = await api(`/api/shared/${share.data.shareId}`);
-  check('shared chat readable without login', publicShare.status === 200 && Array.isArray(publicShare.data?.messages));
+  check(
+    'shared chat readable without login',
+    publicShare.status === 200 && Array.isArray(publicShare.data?.share?.messages),
+    `status ${publicShare.status}`,
+  );
   const revoke = await api(`/api/chats/${chatId}/share`, { method: 'DELETE' });
   check('share revoked', revoke.data?.ok === true);
 
