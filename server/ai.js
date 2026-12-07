@@ -336,15 +336,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const MUSIC_MIN_SECONDS = 5;
 export const MUSIC_MAX_SECONDS = 180;
 const MUSIC_DEFAULT_SECONDS = 30;
-// The provider accepts a long duration in one call, so a single direct request is the
-// primary path; continuation is only used when the returned audio is really shorter.
-const MUSIC_SEGMENT_SECONDS = Math.min(Math.max(Number(process.env.MUSIC_SEGMENT_SECONDS) || MUSIC_MAX_SECONDS, 10), MUSIC_MAX_SECONDS);
-// MusicGen can only generate ~30s per call when it continues from input audio, because the
-// input clip counts toward that window. So a continuation segment uses a short tail as its
-// prompt and asks for the remainder of the window.
+// MusicGen is trained on a 30s window, so one prediction cannot exceed that. Longer
+// tracks are built from real chained predictions and joined audio.
+const MUSIC_SEGMENT_SECONDS = Math.min(Math.max(Number(process.env.MUSIC_SEGMENT_SECONDS) || 30, 5), 30);
+// A continuation segment reuses a short tail of the previous clip as its prompt.
 const MUSIC_CONTINUATION_TAIL_SECONDS = 10;
-const MUSIC_CONTINUATION_SECONDS = 20;
-const MUSIC_TOTAL_DEADLINE_MS = Math.min(Math.max(Number(process.env.MUSIC_TOTAL_DEADLINE_MS) || 300_000, 60_000), 540_000);
+const MUSIC_CONTINUATION_SECONDS = 30;
+const MUSIC_TOTAL_DEADLINE_MS = Math.min(Math.max(Number(process.env.MUSIC_TOTAL_DEADLINE_MS) || 480_000, 60_000), 540_000);
 
 export function normaliseMusicDuration(value) {
   const requested = Math.round(Number(value));
@@ -375,15 +373,47 @@ export async function concatAudioFiles(files, outPath) {
   return outPath;
 }
 
+const musicVersionCache = new Map();
+
+/**
+ * meta/musicgen is a versioned community model, so it cannot be run through the
+ * official-model endpoint (that returns 404). Resolve its current version hash and run
+ * through POST /v1/predictions instead. An `owner/name:version` value is used as-is.
+ */
+async function resolveMusicVersion(key, model) {
+  if (model.includes(':')) return { version: model.split(':').pop(), official: false };
+  const cached = musicVersionCache.get(model);
+  if (cached && cached.expires > Date.now()) return cached.value;
+  let value = { version: null, official: false };
+  try {
+    const res = await fetch(`${REPLICATE_BASE}/models/${model}`, {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(20_000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.latest_version?.id) value = { version: data.latest_version.id, official: false };
+    else if (res.ok) value = { version: null, official: true };
+  } catch {
+    // fall through: try the official-model endpoint and report its answer
+  }
+  musicVersionCache.set(model, { value, expires: Date.now() + 10 * 60_000 });
+  return value;
+}
+
 async function runMusicPrediction({ key, model, input, deadline, segmentIndex }) {
-  const create = await fetch(`${REPLICATE_BASE}/models/${model}/predictions`, {
+  const resolved = await resolveMusicVersion(key, model);
+  const url = resolved.version
+    ? `${REPLICATE_BASE}/predictions`
+    : `${REPLICATE_BASE}/models/${model}/predictions`;
+  const body = resolved.version ? { version: resolved.version, input } : { input };
+  const create = await fetch(url, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${key}`,
       'Content-Type': 'application/json',
       Prefer: 'wait=60',
     },
-    body: JSON.stringify({ input }),
+    body: JSON.stringify(body),
   });
   let data = await create.json().catch(() => ({}));
   if (!create.ok) {
@@ -475,7 +505,7 @@ export async function musicDiagnostics({ probe = false } = {}) {
       const buffer = await runMusicPrediction({
         key: c.musicKey,
         model: c.musicModel,
-        input: { prompt: 'solo piano', duration: 5, output_format: 'mp3', normalization: 'peak', model_version: 'stereo-large' },
+        input: { prompt: 'solo piano', duration: 5, output_format: 'mp3', normalization_strategy: 'peak', model_version: 'stereo-large' },
         deadline: Date.now() + 120_000,
         segmentIndex: 0,
       });
@@ -527,7 +557,7 @@ export async function generateMusic({ prompt, duration = MUSIC_DEFAULT_SECONDS }
         prompt,
         duration: length,
         output_format: 'mp3',
-        normalization: 'peak',
+        normalization_strategy: 'peak',
         model_version: 'stereo-large',
       };
       if (continuationUrl) {
