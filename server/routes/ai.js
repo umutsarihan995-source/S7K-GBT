@@ -12,6 +12,7 @@ import {
   detectLanguage,
   generateImage,
   generateMusic,
+  imageDiagnostics,
   musicDiagnostics,
   groqChatStream,
   groqDiagnostics,
