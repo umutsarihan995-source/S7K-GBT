@@ -1,0 +1,35 @@
+{
+  "name": "s7kgbt",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "S7KGBT - multilingual AI chat platform (Groq chat, vision, voice, image & music generation)",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "node server/index.js",
+    "build": "vite build",
+    "start": "node server/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node scripts/test-api.mjs"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.2",
+    "express": "^4.21.2",
+    "mammoth": "^1.9.0",
+    "multer": "^2.0.1",
+    "pdf-parse": "^1.1.1",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "sql.js": "^1.13.0",
+    "lucide-react": "^0.542.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.10",
+    "@types/react-dom": "^19.1.7",
+    "@vitejs/plugin-react": "^5.0.0",
+    "typescript": "^5.9.2",
+    "vite": "^7.1.3"
+  }
+}
