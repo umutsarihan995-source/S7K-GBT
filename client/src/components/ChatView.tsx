@@ -1,8 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, streamChat, type Message, type UploadedFile } from '../api';
+import { api, ApiError, streamChat, type Chat, type Message, type UploadedFile } from '../api';
 import { useApp } from '../context';
 import MessageBubble from './MessageBubble';
+import ChatMenu from './ChatMenu';
+import BackgroundPicker from './BackgroundPicker';
+import { backgroundStyle, parseBackground } from '../background';
+import { useSpeech } from '../speech';
+import { unlockStore } from '../unlock';
 import * as I from './icons';
+
+const LockGlyph = () => (
+  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="5" y="11" width="14" height="10" rx="2" />
+    <path d="M9 11V8a3 3 0 0 1 6 0v3" />
+  </svg>
+);
 
 type Mode = 'chat' | 'image' | 'music';
 
@@ -51,7 +63,16 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
   const [imageSize, setImageSize] = useState('1024x1024');
   const [duration, setDuration] = useState(15);
   const [cameraOpen, setCameraOpen] = useState(false);
-  const [playing, setPlaying] = useState(false);
+  const [chatMeta, setChatMeta] = useState<Chat | null>(null);
+  const [bgOpen, setBgOpen] = useState(false);
+  const [locked, setLocked] = useState(false);
+  const [lockPassword, setLockPassword] = useState('');
+  const [lockError, setLockError] = useState<string | null>(null);
+  const [unlocking, setUnlocking] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findIndex, setFindIndex] = useState(0);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
 
   const activeId = useRef<string | null>(chatId);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -61,56 +82,54 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const sendRef = useRef<(text?: string) => void>(() => {});
 
-  const speak = useCallback(
-    async (text: string) => {
-      const clean = text.replace(/```[\s\S]*?```/g, '').replace(/[*_#>`]/g, '').trim();
-      if (!clean) return;
-      try {
-        const blob = await api.tts(clean.slice(0, 3500), app.user.voice || undefined);
-        const url = URL.createObjectURL(blob);
-        audioRef.current?.pause();
-        const audio = new Audio(url);
-        audioRef.current = audio;
-        setPlaying(true);
-        audio.onended = () => {
-          setPlaying(false);
-          URL.revokeObjectURL(url);
-        };
-        await audio.play();
-      } catch {
-        if ('speechSynthesis' in window) {
-          const utterance = new SpeechSynthesisUtterance(clean.slice(0, 600));
-          utterance.lang = app.uiLang === 'tr' ? 'tr-TR' : app.uiLang === 'de' ? 'de-DE' : 'en-US';
-          window.speechSynthesis.cancel();
-          window.speechSynthesis.speak(utterance);
-        } else {
-          app.toast(app.errorText(new Error('speech')), 'error');
-        }
-      }
-    },
-    [app],
-  );
+  const speech = useSpeech({
+    lang: app.uiLang,
+    voice: app.user.voice || '',
+    onError: (message: string) => app.toast(message, 'error'),
+  });
+  const speakAloud = useCallback((text: string) => void speech.speak(text), [speech]);
+
+  async function saveVoice(next: string) {
+    try {
+      const data = await api.updateMe({ voice: next });
+      app.setUser(data.user);
+    } catch (err) {
+      app.toast(app.errorText(err), 'error');
+    }
+  }
 
   useEffect(() => {
     activeId.current = chatId;
+    setFindOpen(false);
+    setFindQuery('');
+    setLocked(false);
+    setLockError(null);
     if (!chatId) {
       setMessages([]);
+      setChatMeta(null);
       return;
     }
     let cancelled = false;
     setLoading(true);
     setError(null);
     api
-      .getChat(chatId)
+      .getChat(chatId, unlockStore.get(chatId))
       .then((data) => {
-        if (!cancelled) setMessages(data.messages);
+        if (cancelled) return;
+        setMessages(data.messages);
+        setChatMeta(data.chat);
       })
       .catch((err) => {
-        if (!cancelled) setError(app.errorText(err));
+        if (cancelled) return;
+        if (err instanceof ApiError && err.code === 'chat_locked') {
+          setMessages([]);
+          setLocked(true);
+        } else {
+          setError(app.errorText(err));
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -203,7 +222,7 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
             onDone: (payload) => {
               setStreamText('');
               setMessages((prev) => [...prev, payload.message]);
-              if (voiceOn) void speak(payload.message.content);
+              if (voiceOn) void speech.speak(payload.message.content);
             },
             onError: (payload) => {
               const key = `err.${payload.error}`;
@@ -341,12 +360,108 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
 
   const placeholder =
     mode === 'image' ? t('chat.imagePrompt') : mode === 'music' ? t('chat.musicPrompt') : t('chat.placeholder');
-  const isEmpty = messages.length === 0 && !loading && !streamText;
+  const isEmpty = messages.length === 0 && !loading && !streamText && !locked;
+  const bg = parseBackground(app.user.background);
+  const bgStyle = backgroundStyle(bg, app.theme === 'dark');
+  const needle = findQuery.trim().toLowerCase();
+  const matches = needle ? messages.filter((message) => message.content.toLowerCase().includes(needle)) : [];
+
+  function jumpTo(index: number) {
+    if (matches.length === 0) return;
+    const bounded = ((index % matches.length) + matches.length) % matches.length;
+    setFindIndex(bounded);
+    setHighlightId(matches[bounded].id);
+    document.getElementById(`msg-${matches[bounded].id}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+
+  async function submitUnlock(event: React.FormEvent) {
+    event.preventDefault();
+    if (!chatId) return;
+    setUnlocking(true);
+    setLockError(null);
+    try {
+      const result = await api.unlockChat(chatId, lockPassword);
+      if (result.unlockToken) unlockStore.set(chatId, result.unlockToken);
+      setChatMeta(result.chat);
+      const data = await api.getChat(chatId, result.unlockToken || unlockStore.get(chatId));
+      setMessages(data.messages);
+      setLocked(false);
+      setLockPassword('');
+    } catch {
+      setLockError(t('lock.wrong'));
+    } finally {
+      setUnlocking(false);
+    }
+  }
 
   return (
     <div className="chat-shell">
+      {bgStyle && <div className="chat-bg" style={bgStyle} aria-hidden="true" />}
+
+      <div className="chat-topbar">
+        <div className="chat-topbar-main">
+          <span className="chat-topbar-title">{chatMeta?.title || t('nav.chat')}</span>
+          {chatMeta?.pinned && <span className="chip">{t('menu.pinnedChip')}</span>}
+          {chatMeta?.locked && <span className="chip">{t('menu.lockedChip')}</span>}
+        </div>
+        <div className="chat-topbar-actions">
+          <button className="btn-icon" aria-label={t('bg.title')} title={t('bg.title')} onClick={() => setBgOpen(true)}>
+            <I.IconImage size={17} />
+          </button>
+          <button
+            className={`btn-icon ${voiceOn ? 'active' : ''}`}
+            aria-label={t('voice.title')}
+            aria-pressed={voiceOn}
+            title={voiceOn ? t('voice.conversationOn') : t('voice.conversation')}
+            onClick={() => {
+              const next = !voiceOn;
+              setVoiceOn(next);
+              if (!next) speech.stop();
+            }}
+          >
+            <I.IconVolume size={17} />
+          </button>
+          <ChatMenu
+            chat={chatMeta}
+            onChanged={(next) => {
+              setChatMeta(next);
+              void app.refreshChats();
+            }}
+            onArchived={() => {
+              void app.refreshChats();
+              app.newChat();
+            }}
+            onDeleted={() => {
+              void app.refreshChats();
+              app.newChat();
+            }}
+            onFind={() => setFindOpen(true)}
+          />
+        </div>
+      </div>
+
       <div className="chat-scroll">
         <div className="chat-thread">
+          {locked && (
+            <form className="lock-gate" onSubmit={submitUnlock}>
+              <div className="lock-gate-icon"><LockGlyph /></div>
+              <h2>{t('lock.lockedTitle')}</h2>
+              <p className="muted">{t('lock.lockedHint')}</p>
+              {lockError && <div className="banner error">{lockError}</div>}
+              <input
+                className="input"
+                type="password"
+                autoComplete="current-password"
+                placeholder={t('lock.password')}
+                value={lockPassword}
+                onChange={(event) => setLockPassword(event.target.value)}
+              />
+              <button className="btn btn-primary" type="submit" disabled={unlocking || lockPassword.length === 0}>
+                {unlocking ? t('common.loading') : t('lock.open')}
+              </button>
+            </form>
+          )}
+
           {loading && (
             <div className="empty">
               <span className="spinner" /> {t('common.loading')}
@@ -369,7 +484,13 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
           )}
 
           {messages.map((message) => (
-            <MessageBubble key={message.id} message={message} onSpeak={speak} />
+            <div
+              key={message.id}
+              id={`msg-${message.id}`}
+              className={`msg-anchor ${highlightId === message.id ? 'hl' : ''}`}
+            >
+              <MessageBubble message={message} onSpeak={speakAloud} />
+            </div>
           ))}
 
           {streamText && (
@@ -402,6 +523,51 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
           <div ref={bottomRef} />
         </div>
       </div>
+
+      {findOpen && (
+        <div className="find-bar">
+          <input
+            className="input find-input"
+            autoFocus
+            value={findQuery}
+            placeholder={t('find.placeholder')}
+            aria-label={t('menu.find')}
+            onChange={(event) => {
+              setFindQuery(event.target.value);
+              setFindIndex(0);
+              setHighlightId(null);
+            }}
+          />
+          <span className="find-count">
+            {needle ? (matches.length ? `${findIndex + 1}/${matches.length}` : t('find.none')) : ''}
+          </span>
+          <button className="btn-icon" aria-label={t('find.prev')} onClick={() => jumpTo(findIndex - 1)} disabled={!matches.length}>
+            ↑
+          </button>
+          <button className="btn-icon" aria-label={t('find.next')} onClick={() => jumpTo(findIndex + 1)} disabled={!matches.length}>
+            ↓
+          </button>
+          <button className="btn-icon" aria-label={t('find.close')} onClick={() => setFindOpen(false)}>
+            <I.IconX size={14} />
+          </button>
+        </div>
+      )}
+
+      {speech.speaking && (
+        <div className="voice-bar">
+          <span className="voice-bar-label">
+            {speech.state === 'loading' ? t('voice.loading') : t('voice.title')}
+          </span>
+          {speech.state === 'playing' ? (
+            <button className="btn ghost" onClick={speech.pause}>{t('voice.pause')}</button>
+          ) : (
+            <button className="btn ghost" onClick={speech.resume} disabled={speech.state === 'loading'}>
+              {t('voice.resume')}
+            </button>
+          )}
+          <button className="btn ghost" onClick={speech.stop}>{t('voice.stop')}</button>
+        </div>
+      )}
 
       <div className="composer-wrap">
         <div className="composer">
@@ -528,7 +694,20 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
                 <I.IconVolume size={14} />
                 {voiceOn ? t('chat.voiceOn') : t('chat.voiceOff')}
               </button>
-              {playing && <span className="badge ok">{t('chat.speak')}</span>}
+              <select
+                className="select voice-select"
+                value={app.user.voice || ''}
+                aria-label={t('voice.pick')}
+                title={t('voice.pick')}
+                onChange={(event) => void saveVoice(event.target.value)}
+              >
+                <option value="">{t('voice.device')}</option>
+                {speech.voices.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.label}{option.engine === 'cloud' ? ` · ${t('voice.cloud')}` : ''}
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
         </div>
@@ -557,6 +736,13 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
           }}
         />
       </div>
+
+      <BackgroundPicker
+        open={bgOpen}
+        onClose={() => setBgOpen(false)}
+        raw={app.user.background || ''}
+        onChange={() => undefined}
+      />
 
       {cameraOpen && (
         <div className="modal-backdrop show" onClick={closeCamera}>
