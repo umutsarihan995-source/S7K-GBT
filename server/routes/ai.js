@@ -13,6 +13,7 @@ import {
   generateImage,
   generateMusic,
   groqChatStream,
+  groqDiagnostics,
   providerStatus,
   speak,
   transcribeAudio,
@@ -223,18 +224,19 @@ router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), asyn
       }
     });
 
-    const body = await groqChatStream({ model, messages: groqMessages, signal: controller.signal });
-
+    // Start the stream before calling Groq so the client gets the chat id at
+    // once and any upstream failure arrives as an SSE error event.
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
     const send = (payload) => {
       if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
     send({ type: 'meta', chatId: chat.id, title: chat.title, userMessage, model });
+
+    const body = await groqChatStream({ model, messages: groqMessages, signal: controller.signal });
 
     const reader = body.getReader();
     const decoder = new TextDecoder();
@@ -297,6 +299,10 @@ router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), asyn
       userMessage,
     });
   }
+});
+
+router.get('/diagnostics', async (_req, res) => {
+  res.json({ groq: await groqDiagnostics(), providers: providerStatus() });
 });
 
 router.post('/voice/transcribe', rateLimit({ key: 'stt', max: 40, windowMs: 60_000 }), audioUpload.single('audio'), async (req, res) => {

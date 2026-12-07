@@ -103,6 +103,35 @@ async function groqFetch(path, init) {
   return fetch(`${GROQ_BASE}${path}`, init);
 }
 
+export async function groqDiagnostics() {
+  const c = config();
+  if (!c.groqKey) return { configured: false };
+  const started = Date.now();
+  try {
+    const res = await fetch(`${GROQ_BASE}/models`, {
+      headers: { Authorization: `Bearer ${c.groqKey}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    const text = await res.text();
+    return {
+      configured: true,
+      reachable: true,
+      ok: res.ok,
+      status: res.status,
+      ms: Date.now() - started,
+      detail: text.slice(0, 300),
+    };
+  } catch (err) {
+    return {
+      configured: true,
+      reachable: false,
+      ok: false,
+      ms: Date.now() - started,
+      detail: String(err?.message || err).slice(0, 300),
+    };
+  }
+}
+
 export async function groqChatStream({ model, messages, signal, temperature = 0.7, maxTokens = 2048 }) {
   const res = await groqFetch('/chat/completions', {
     method: 'POST',
