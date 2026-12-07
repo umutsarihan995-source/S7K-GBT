@@ -440,14 +440,15 @@ async function tailClip(file, outPath, seconds) {
 
 /**
  * Reports whether the configured music token is actually accepted by the provider, without
- * ever returning the token itself. Used by /api/diagnostics so a rejected key is visible
- * as an actionable message instead of a generic failure.
+ * ever returning the token itself. With probe=true it also performs one real prediction so a
+ * rejected prediction is visible as JSON (a 5xx from /api/chat is masked by the proxy).
  */
-export async function musicDiagnostics() {
+export async function musicDiagnostics({ probe = false } = {}) {
   const c = config();
   if (!c.musicKey) {
     return { configured: false, reachable: false, model: c.musicModel, detail: 'MUSIC_API_KEY is not set.' };
   }
+  let result;
   try {
     const res = await fetch(`${REPLICATE_BASE}/account`, {
       headers: { Authorization: `Bearer ${c.musicKey}` },
@@ -455,18 +456,35 @@ export async function musicDiagnostics() {
     });
     const data = await res.json().catch(() => ({}));
     if (res.ok) {
-      return { configured: true, reachable: true, status: res.status, model: c.musicModel, account: data?.username || null };
+      result = { configured: true, reachable: true, status: res.status, model: c.musicModel, account: data?.username || null };
+    } else {
+      result = {
+        configured: true,
+        reachable: false,
+        status: res.status,
+        model: c.musicModel,
+        detail: String(data?.detail || data?.title || data?.error || '').slice(0, 200) || `Provider answered ${res.status}.`,
+      };
     }
-    return {
-      configured: true,
-      reachable: false,
-      status: res.status,
-      model: c.musicModel,
-      detail: String(data?.detail || data?.title || data?.error || '').slice(0, 200) || `Provider answered ${res.status}.`,
-    };
   } catch (error) {
-    return { configured: true, reachable: false, status: null, model: c.musicModel, detail: String(error?.message || error).slice(0, 200) };
+    result = { configured: true, reachable: false, status: null, model: c.musicModel, detail: String(error?.message || error).slice(0, 200) };
   }
+  if (probe && result.reachable) {
+    try {
+      const started = Date.now();
+      const buffer = await runMusicPrediction({
+        key: c.musicKey,
+        model: c.musicModel,
+        input: { prompt: 'solo piano', duration: 5, output_format: 'mp3', normalization: 'peak', model_version: 'stereo-large' },
+        deadline: Date.now() + 120_000,
+        segmentIndex: 0,
+      });
+      result.prediction = { ok: true, bytes: buffer.length, ms: Date.now() - started };
+    } catch (error) {
+      result.prediction = { ok: false, code: error?.code || null, status: error?.status || null, message: String(error?.message || error).slice(0, 300) };
+    }
+  }
+  return result;
 }
 
 /** Publishes a clip so the provider can continue from it. */

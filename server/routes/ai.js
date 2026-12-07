@@ -338,10 +338,10 @@ router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), asyn
   }
 });
 
-router.get('/diagnostics', async (_req, res) => {
+router.get('/diagnostics', async (req, res) => {
   res.json({
     groq: { ...(await groqDiagnostics()), resolvedChatModel: await resolveGroqModel('chat') },
-    music: await musicDiagnostics(),
+    music: await musicDiagnostics({ probe: req.query?.probe === '1' }),
     providers: providerStatus(),
   });
 });
