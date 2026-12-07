@@ -336,7 +336,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const MUSIC_MIN_SECONDS = 5;
 export const MUSIC_MAX_SECONDS = 180;
 const MUSIC_DEFAULT_SECONDS = 30;
-const MUSIC_SEGMENT_SECONDS = Math.min(Math.max(Number(process.env.MUSIC_SEGMENT_SECONDS) || 90, 10), 120);
+// The provider accepts a long duration in one call, so a single direct request is the
+// primary path; continuation is only used when the returned audio is really shorter.
+const MUSIC_SEGMENT_SECONDS = Math.min(Math.max(Number(process.env.MUSIC_SEGMENT_SECONDS) || MUSIC_MAX_SECONDS, 10), MUSIC_MAX_SECONDS);
 const MUSIC_TOTAL_DEADLINE_MS = Math.min(Math.max(Number(process.env.MUSIC_TOTAL_DEADLINE_MS) || 300_000, 60_000), 540_000);
 
 export function normaliseMusicDuration(value) {
@@ -465,8 +467,12 @@ export async function generateMusic({ prompt, duration = MUSIC_DEFAULT_SECONDS }
       const file = path.join(dir, `segment-${segments.length}.mp3`);
       await fs.promises.writeFile(file, buffer);
       segments.push(file);
-      remaining -= length;
-      if (remaining <= 0) break;
+      // Decrement by the measured length, so audio the provider really returned is never
+      // counted as more than it is. A short clip triggers genuine continuation.
+      const measuredSegment = await measureAudioSeconds(file).catch(() => null);
+      remaining -= measuredSegment && measuredSegment > 0.5 ? measuredSegment : length;
+      if (remaining <= 0.5) break;
+      if (segments.length >= 8) break;
       try {
         continuationUrl = await uploadForContinuation(c.musicKey, buffer, 'audio/mpeg');
       } catch {
