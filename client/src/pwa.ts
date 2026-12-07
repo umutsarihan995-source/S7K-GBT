@@ -23,10 +23,11 @@ export function isStandalone(): boolean {
 }
 
 export async function promptInstall(): Promise<'accepted' | 'dismissed' | 'unavailable'> {
-  if (!deferredPrompt?.prompt) return 'unavailable';
   const event = deferredPrompt;
+  const prompt = event?.prompt;
+  if (!event || !prompt) return 'unavailable';
   deferredPrompt = null;
-  await event.prompt();
+  await prompt.call(event);
   const choice = await event.userChoice;
   return choice?.outcome === 'accepted' ? 'accepted' : 'dismissed';
 }

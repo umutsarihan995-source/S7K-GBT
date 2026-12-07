@@ -161,7 +161,6 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
   useEffect(
     () => () => {
       streamRef.current?.getTracks().forEach((track) => track.stop());
-      audioRef.current?.pause();
       abortRef.current?.abort();
     },
     [],

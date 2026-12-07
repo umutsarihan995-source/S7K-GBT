@@ -261,7 +261,7 @@ export const api = {
       `/api/chats/${chatId}`,
       unlockToken ? { headers: { 'x-chat-unlock': unlockToken } } : {},
     ),
-  patchChat: (chatId: string, payload: { title?: string; archived?: boolean }) =>
+  patchChat: (chatId: string, payload: { title?: string; archived?: boolean; projectId?: string | null }) =>
     request<{ chat: Chat }>(`/api/chats/${chatId}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteChat: (chatId: string) => request<{ ok: boolean }>(`/api/chats/${chatId}`, { method: 'DELETE' }),
 
