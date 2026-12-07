@@ -8,6 +8,7 @@ const execFileAsync = promisify(execFile);
 
 const GROQ_BASE = process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1';
 const REPLICATE_BASE = process.env.REPLICATE_BASE_URL || 'https://api.replicate.com/v1';
+const GEMINI_BASE = process.env.GEMINI_API_URL || 'https://generativelanguage.googleapis.com/v1beta';
 
 export class AppError extends Error {
   constructor(status, code, message, detail) {
@@ -31,6 +32,9 @@ export function config() {
     imageUrl: (process.env.IMAGE_API_URL || 'https://api.cloudflare.com/client/v4').replace(/\/+$/, ''),
     imageModel: process.env.IMAGE_MODEL || '@cf/black-forest-labs/flux-1-schnell',
     imageEditModel: process.env.IMAGE_EDIT_MODEL || '@cf/black-forest-labs/flux-2-klein-4b',
+    geminiKey: process.env.GEMINI_API_KEY || '',
+    geminiTtsModel: process.env.GEMINI_TTS_MODEL || 'gemini-2.5-flash-preview-tts',
+    geminiVoice: process.env.GEMINI_TTS_VOICE || 'Kore',
     musicKey: process.env.MUSIC_API_KEY || '',
     musicModel: process.env.MUSIC_MODEL || 'meta/musicgen',
     musicMaxSeconds: MUSIC_MAX_SECONDS,
@@ -42,6 +46,8 @@ export function providerStatus() {
   const c = config();
   return {
     groq: Boolean(c.groqKey),
+    geminiTts: Boolean(c.geminiKey),
+    tts: Boolean(c.geminiKey || c.groqKey),
     image: Boolean(c.imageKey),
     imageEdit: Boolean(c.imageKey),
     music: Boolean(c.musicKey),
