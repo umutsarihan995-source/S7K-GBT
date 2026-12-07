@@ -69,7 +69,7 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
   const [recording, setRecording] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [imageSize, setImageSize] = useState('1024x1024');
-  const [duration, setDuration] = useState(15);
+  const [duration, setDuration] = useState(60);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [chatMeta, setChatMeta] = useState<Chat | null>(null);
   const [bgOpen, setBgOpen] = useState(false);
@@ -685,9 +685,9 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
 
               {mode === 'music' && (
                 <select className="select" value={duration} onChange={(event) => setDuration(Number(event.target.value))}>
-                  {[10, 15, 20, 30].map((value) => (
+                  {[15, 30, 60, 90, 120, 180].map((value) => (
                     <option key={value} value={value}>
-                      {value} {t('chat.seconds')}
+                      {value % 60 === 0 ? `${value / 60} ${t('chat.minutes')}` : `${value} ${t('chat.seconds')}`}
                     </option>
                   ))}
                 </select>
