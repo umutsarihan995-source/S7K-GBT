@@ -168,16 +168,24 @@ router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), asyn
         text,
         filePath,
         gen.mime,
-        JSON.stringify({ model: config().musicModel, seconds: gen.seconds }),
+        JSON.stringify({
+          model: gen.model,
+          provider: gen.provider,
+          seconds: gen.seconds,
+          requestedSeconds: gen.requestedSeconds,
+          segments: gen.segments,
+          extended: gen.extended,
+          measured: gen.measured,
+        }),
         now(),
       ]);
       const assistantMessage = insertMessage({
         chatId: chat.id,
         userId: user.id,
         role: 'assistant',
-        content: `Generated music track for the prompt: ${text}`,
+        content: musicSummary(gen, text),
         attachments: [{ id: libId, kind: 'music', name: text.slice(0, 60), mime: gen.mime, url: `/api/library/${libId}/file` }],
-        model: config().musicModel,
+        model: gen.model,
       });
       return res.json({ chatId: chat.id, title: chat.title, userMessage, assistantMessage });
     }
