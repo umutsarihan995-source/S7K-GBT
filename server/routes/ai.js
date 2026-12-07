@@ -92,6 +92,33 @@ function loadAttachments(userId, ids) {
   return all(`SELECT * FROM files WHERE user_id = ? AND id IN (${placeholders})`, [userId, ...unique]);
 }
 
+function musicLength(seconds) {
+  if (!Number.isFinite(seconds)) return null;
+  const total = Math.round(seconds);
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  return minutes > 0 ? `${minutes}:${String(rest).padStart(2, '0')}` : `${rest}s`;
+}
+
+/**
+ * Describes a generated track using its measured length only. When the provider
+ * produced less audio than requested the message says so instead of implying a
+ * three-minute track exists.
+ */
+function musicSummary(gen, text) {
+  const actual = musicLength(gen.seconds);
+  if (!actual) {
+    return `Generated a music track for the prompt: ${text}. Its exact length could not be measured, so no duration is claimed.`;
+  }
+  const requested = musicLength(gen.requestedSeconds);
+  const base = `Generated a ${actual} music track for the prompt: ${text}`;
+  if (gen.seconds + 2 < gen.requestedSeconds) {
+    const how = gen.extended ? ' even after extending it' : '';
+    return `${base}. You asked for ${requested}, but the provider only produced ${actual}${how}.`;
+  }
+  return `${base}${gen.extended ? ` (extended from ${gen.segments} clips)` : ''}.`;
+}
+
 function imageDataUrl(file) {
   const buffer = fs.readFileSync(file.path);
   if (buffer.length > 8 * 1024 * 1024) return null;
