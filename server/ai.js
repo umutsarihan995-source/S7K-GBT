@@ -299,32 +299,196 @@ export async function speak(text, voice) {
   return Buffer.from(await res.arrayBuffer());
 }
 
-export async function generateImage({ prompt, size = '1024x1024' }) {
+const CLOUDFLARE_API = 'https://api.cloudflare.com/client/v4';
+const CF_MODEL_DEFAULT = '@cf/black-forest-labs/flux-1-schnell';
+const CF_EDIT_MODEL_DEFAULT = '@cf/black-forest-labs/flux-2-klein-4b';
+
+let cachedAccountId = '';
+let cachedEditField = '';
+
+function sniffImageMime(buffer) {
+  if (!buffer || buffer.length < 12) return 'image/png';
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return 'image/png';
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+  if (buffer.slice(0, 4).toString('ascii') === 'RIFF' && buffer.slice(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  if (buffer.slice(0, 3).toString('ascii') === 'GIF') return 'image/gif';
+  return 'image/png';
+}
+
+function cloudflareError(status, detail) {
+  const msg = String(detail || '').slice(0, 240);
+  if (status === 401 || status === 403) {
+    return new AppError(503, 'image_auth_failed', `Cloudflare Workers AI rejected the token (${status}): ${msg} Create an API token with the "Workers AI" permission at https://dash.cloudflare.com/profile/api-tokens and save it as IMAGE_API_KEY.`);
+  }
+  if (status === 404) {
+    return new AppError(503, 'image_model_missing', `Cloudflare Workers AI could not find that model or account (404): ${msg} Check IMAGE_MODEL and the Cloudflare account ID.`);
+  }
+  if (status === 429) {
+    return new AppError(503, 'image_rate_limited', `Cloudflare Workers AI rate limit reached (429): ${msg}`);
+  }
+  if (status === 400 || status === 422) {
+    return new AppError(503, 'image_bad_request', `Cloudflare Workers AI rejected the request (${status}): ${msg}`);
+  }
+  return new AppError(503, 'image_failed', `Cloudflare Workers AI error (${status}): ${msg}`);
+}
+
+/** The REST endpoint needs the Cloudflare account ID: /accounts/{id}/ai/run/{model}. */
+async function resolveImageAccountId(c) {
+  if (cachedAccountId) return cachedAccountId;
+  if (c.imageAccountId) {
+    cachedAccountId = c.imageAccountId;
+    return cachedAccountId;
+  }
+  const fromUrl = /accounts\/([A-Za-z0-9]{32})/.exec(c.imageUrl);
+  if (fromUrl) {
+    cachedAccountId = fromUrl[1];
+    return cachedAccountId;
+  }
+  const res = await fetch(`${c.imageUrl}/accounts?per_page=50`, {
+    headers: { Authorization: `Bearer ${c.imageKey}` },
+  });
+  const data = await res.json().catch(() => null);
+  const list = Array.isArray(data?.result) ? data.result : [];
+  const found = list.find((item) => item && typeof item.id === 'string' && item.id.length === 32);
+  if (!found) {
+    const detail = Array.isArray(data?.errors) && data.errors.length
+      ? data.errors.map((e) => e?.message || '').filter(Boolean).join('; ')
+      : `HTTP ${res.status}`;
+    throw new AppError(503, 'image_account_missing', `Cloudflare Workers AI needs your account ID. Add IMAGE_ACCOUNT_ID (the 32-character ID in your Cloudflare dashboard URL) in Settings → Environment variables. Details: ${detail}`);
+  }
+  cachedAccountId = found.id;
+  return cachedAccountId;
+}
+
+function imageRunUrl(c, accountId, model) {
+  return `${c.imageUrl}/accounts/${accountId}/ai/run/${model}`;
+}
+
+async function readImageResult(res) {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType.startsWith('image/')) {
+    if (!res.ok) throw cloudflareError(res.status, `HTTP ${res.status}`);
+    return { buffer: Buffer.from(await res.arrayBuffer()), mime: contentType.split(';')[0].trim() };
+  }
+  const data = await res.json().catch(() => null);
+  if (!res.ok || data?.success === false) {
+    const detail = Array.isArray(data?.errors) && data.errors.length
+      ? data.errors.map((e) => e?.message || JSON.stringify(e)).filter(Boolean).join('; ')
+      : JSON.stringify(data ?? {}).slice(0, 240);
+    throw cloudflareError(res.status, detail);
+  }
+  const raw = data?.result?.image || (typeof data?.result === 'string' ? data.result : '');
+  const b64 = typeof raw === 'string' ? raw.replace(/^data:image\/[a-z]+;base64,/, '') : '';
+  if (!b64) {
+    throw new AppError(503, 'image_failed', 'Cloudflare Workers AI returned no image data.');
+  }
+  const buffer = Buffer.from(b64, 'base64');
+  return { buffer, mime: sniffImageMime(buffer) };
+}
+
+/**
+ * Image generation and editing are served by Cloudflare Workers AI.
+ * IMAGE_API_KEY must hold a Cloudflare API token with the Workers AI permission;
+ * the key is only ever read here on the server.
+ */
+export async function generateImage({ prompt, image, imageMime, steps }) {
   const c = config();
   if (!c.imageKey) {
-    throw new AppError(503, 'image_not_configured', 'Image generation is not connected. Add IMAGE_API_KEY (an OpenAI-compatible images API key) in Settings → Environment variables.');
+    throw new AppError(503, 'image_not_configured', 'Image generation is not connected. Add IMAGE_API_KEY (a Cloudflare Workers AI token) in Settings → Environment variables.');
   }
-  const res = await fetch(`${c.imageUrl}/images/generations`, {
+  const text = String(prompt || '').trim();
+  if (!text) throw new AppError(400, 'empty_prompt', 'Please describe the image you want.');
+
+  const accountId = await resolveImageAccountId(c);
+  const source = Buffer.isBuffer(image) && image.length ? image : null;
+  if (source) return editImage({ c, accountId, prompt: text, source, imageMime });
+
+  const stepCount = Number.isFinite(Number(steps)) ? Math.min(8, Math.max(1, Math.round(Number(steps)))) : 4;
+  const res = await fetch(imageRunUrl(c, accountId, c.imageModel), {
     method: 'POST',
     headers: { Authorization: `Bearer ${c.imageKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: c.imageModel, prompt, size, n: 1 }),
+    body: JSON.stringify({ prompt: text.slice(0, 2048), steps: stepCount }),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const msg = data?.error?.message || JSON.stringify(data).slice(0, 220);
-    throw new AppError(502, 'image_failed', `Image provider error (${res.status}): ${msg}`);
-  }
-  const item = Array.isArray(data.data) ? data.data[0] : null;
-  if (!item) throw new AppError(502, 'image_failed', 'The image provider returned no image.');
-  if (item.b64_json) return { buffer: Buffer.from(item.b64_json, 'base64'), mime: 'image/png', revisedPrompt: item.revised_prompt };
-  if (item.url) {
-    const img = await fetch(item.url);
-    if (!img.ok) throw new AppError(502, 'image_failed', 'Could not download the generated image.');
-    const mime = img.headers.get('content-type') || 'image/png';
-    return { buffer: Buffer.from(await img.arrayBuffer()), mime, revisedPrompt: item.revised_prompt };
-  }
-  throw new AppError(502, 'image_failed', 'The image provider response was not understood.');
+  const out = await readImageResult(res);
+  return { ...out, provider: 'cloudflare-workers-ai', model: c.imageModel, edited: false };
 }
+
+/**
+ * Image-to-image editing uses FLUX.2 [klein], which accepts multipart input with a
+ * source image plus a text instruction. The multipart field name is not published in
+ * the machine-readable schema, so the known variants are tried in order and the
+ * working one is remembered for the process lifetime.
+ */
+async function editImage({ c, accountId, prompt, source, imageMime }) {
+  const url = imageRunUrl(c, accountId, c.imageEditModel);
+  const mime = imageMime && imageMime.startsWith('image/') ? imageMime : sniffImageMime(source);
+  const fields = cachedEditField ? [cachedEditField] : ['input_image', 'image', 'input_image_0'];
+  let lastError = null;
+
+  for (const field of fields) {
+    const form = new FormData();
+    form.append('prompt', prompt.slice(0, 2048));
+    form.append(field, new Blob([source], { type: mime }), 'input.png');
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${c.imageKey}` },
+      body: form,
+    });
+    try {
+      const out = await readImageResult(res);
+      cachedEditField = field;
+      return { ...out, provider: 'cloudflare-workers-ai', model: c.imageEditModel, edited: true };
+    } catch (err) {
+      lastError = err;
+      if (err.code === 'image_auth_failed' || err.code === 'image_rate_limited' || err.code === 'image_model_missing') {
+        throw err;
+      }
+    }
+  }
+
+  const detail = lastError?.message ? ` Last provider response: ${lastError.message}` : '';
+  throw new AppError(
+    503,
+    'image_edit_unsupported',
+    `Image editing could not be completed with the connected model (${c.imageEditModel}). Cloudflare Workers AI did not accept the image-plus-instruction request, so editing is unavailable with this model. Text-to-image generation still works.${detail}`,
+  );
+}
+
+export async function imageDiagnostics({ probe = false } = {}) {
+  const c = config();
+  const result = {
+    provider: 'cloudflare-workers-ai',
+    configured: Boolean(c.imageKey),
+    endpoint: `${c.imageUrl}/accounts/{account_id}/ai/run/{model}`,
+    model: c.imageModel || CF_MODEL_DEFAULT,
+    editModel: c.imageEditModel || CF_EDIT_MODEL_DEFAULT,
+  };
+  if (!c.imageKey) {
+    return { ...result, reachable: false, code: 'image_not_configured', message: 'IMAGE_API_KEY is not set.' };
+  }
+  try {
+    const accountId = await resolveImageAccountId(c);
+    result.accountIdResolved = true;
+    result.accountIdSource = c.imageAccountId ? 'IMAGE_ACCOUNT_ID' : 'discovered';
+    const verify = await fetch(`${c.imageUrl}/accounts/${accountId}/tokens/verify`, {
+      headers: { Authorization: `Bearer ${c.imageKey}` },
+    });
+    result.tokenVerifyStatus = verify.status;
+    result.reachable = true;
+    if (probe) {
+      try {
+        const gen = await generateImage({ prompt: 'a small red apple on a white table, product photo', steps: 4 });
+        result.probe = { ok: true, bytes: gen.buffer.length, mime: gen.mime, model: gen.model };
+      } catch (err) {
+        result.probe = { ok: false, code: err.code || 'image_failed', status: err.status || 0, message: err.message };
+      }
+    }
+    return result;
+  } catch (err) {
+    return { ...result, reachable: false, code: err.code || 'image_failed', message: err.message };
+  }
+}
+
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
