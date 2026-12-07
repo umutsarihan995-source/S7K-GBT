@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="112" fill="#0f766e"/>
+  <path d="M256 96c-88 0-160 60-160 134 0 42 24 80 62 104v60l58-32c13 2 26 3 40 3 88 0 160-60 160-135S344 96 256 96z" fill="#ffffff" opacity="0.96"/>
+  <text x="256" y="266" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="118" font-weight="700" fill="#0f766e">S7</text>
+</svg>
