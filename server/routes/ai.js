@@ -1,0 +1,323 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import multer from 'multer';
+import { all, get, run, id, now, GENERATED_DIR } from '../db.js';
+import { requireAuth } from '../auth.js';
+import { rateLimit } from '../limit.js';
+import {
+  AppError,
+  buildSystemPrompt,
+  config,
+  detectLanguage,
+  generateImage,
+  generateMusic,
+  groqChatStream,
+  providerStatus,
+  speak,
+  transcribeAudio,
+} from '../ai.js';
+
+const router = express.Router();
+const audioUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024, files: 1 } });
+
+router.get('/config', (req, res) => {
+  res.json({ providers: providerStatus() });
+});
+
+router.use(requireAuth);
+
+const MAX_DOC_CHARS = 12_000;
+
+function ensureChat(user, { chatId, title, projectId }) {
+  if (chatId) {
+    const chat = get('SELECT * FROM chats WHERE id = ? AND user_id = ?', [chatId, user.id]);
+    if (!chat) throw new AppError(404, 'chat_not_found', 'Chat not found.');
+    return chat;
+  }
+  const newId = id();
+  const ts = now();
+  run('INSERT INTO chats (id, user_id, title, project_id, archived, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)', [
+    newId,
+    user.id,
+    title,
+    projectId || null,
+    ts,
+    ts,
+  ]);
+  return get('SELECT * FROM chats WHERE id = ?', [newId]);
+}
+
+function attachmentMeta(file) {
+  return {
+    id: file.id,
+    kind: file.kind,
+    name: file.name,
+    mime: file.mime,
+    url: `/api/files/${file.id}`,
+  };
+}
+
+function insertMessage({ chatId, userId, role, content, attachments = [], model = null }) {
+  const messageId = id();
+  const ts = now();
+  run('INSERT INTO messages (id, chat_id, user_id, role, content, attachments, model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [
+    messageId,
+    chatId,
+    userId,
+    role,
+    content,
+    JSON.stringify(attachments),
+    model,
+    ts,
+  ]);
+  run('UPDATE chats SET updated_at = ? WHERE id = ?', [ts, chatId]);
+  return {
+    id: messageId,
+    role,
+    content,
+    attachments,
+    model,
+    createdAt: ts,
+  };
+}
+
+function loadAttachments(userId, ids) {
+  if (!Array.isArray(ids) || !ids.length) return [];
+  const unique = [...new Set(ids.filter((v) => typeof v === 'string'))].slice(0, 6);
+  if (!unique.length) return [];
+  const placeholders = unique.map(() => '?').join(',');
+  return all(`SELECT * FROM files WHERE user_id = ? AND id IN (${placeholders})`, [userId, ...unique]);
+}
+
+function imageDataUrl(file) {
+  const buffer = fs.readFileSync(file.path);
+  if (buffer.length > 8 * 1024 * 1024) return null;
+  return `data:${file.mime || 'image/png'};base64,${buffer.toString('base64')}`;
+}
+
+router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), async (req, res) => {
+  const user = req.user;
+  const mode = ['chat', 'image', 'music'].includes(req.body?.mode) ? req.body.mode : 'chat';
+  const requestedLanguage = ['auto', 'tr', 'de', 'en'].includes(req.body?.language) ? req.body.language : user.language || 'auto';
+  const text = String(req.body?.message || '').trim().slice(0, 12_000);
+  const files = loadAttachments(user.id, req.body?.attachments);
+  const projectId = req.body?.projectId || null;
+
+  if (!text && !files.length) {
+    return res.status(400).json({ error: 'empty_message', message: 'Please write a message or attach a file.' });
+  }
+  if (mode !== 'chat' && !text) {
+    return res.status(400).json({ error: 'empty_prompt', message: 'Please describe what you want to create.' });
+  }
+
+  const title = (text || files[0]?.name || 'New chat').slice(0, 70);
+  const chat = ensureChat(user, { chatId: req.body?.chatId, title, projectId });
+  const attachments = files.map(attachmentMeta);
+  const userMessage = insertMessage({
+    chatId: chat.id,
+    userId: user.id,
+    role: 'user',
+    content: text,
+    attachments,
+    model: null,
+  });
+
+  try {
+    if (mode === 'image') {
+      const gen = await generateImage({ prompt: text, size: typeof req.body?.size === 'string' ? req.body.size : '1024x1024' });
+      const libId = id();
+      const ext = gen.mime.includes('jpeg') ? '.jpg' : gen.mime.includes('webp') ? '.webp' : '.png';
+      const filePath = path.join(GENERATED_DIR, `${libId}${ext}`);
+      fs.writeFileSync(filePath, gen.buffer);
+      run('INSERT INTO library (id, user_id, kind, title, prompt, path, mime, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', [
+        libId,
+        user.id,
+        'image',
+        text.slice(0, 90),
+        text,
+        filePath,
+        gen.mime,
+        JSON.stringify({ model: config().imageModel, revisedPrompt: gen.revisedPrompt || '' }),
+        now(),
+      ]);
+      const assistantMessage = insertMessage({
+        chatId: chat.id,
+        userId: user.id,
+        role: 'assistant',
+        content: `Generated image for the prompt: ${text}`,
+        attachments: [{ id: libId, kind: 'image', name: text.slice(0, 60), mime: gen.mime, url: `/api/library/${libId}/file` }],
+        model: config().imageModel,
+      });
+      return res.json({ chatId: chat.id, title: chat.title, userMessage, assistantMessage });
+    }
+
+    if (mode === 'music') {
+      const gen = await generateMusic({ prompt: text, duration: req.body?.duration });
+      const libId = id();
+      const ext = gen.mime.includes('wav') ? '.wav' : gen.mime.includes('ogg') ? '.ogg' : '.mp3';
+      const filePath = path.join(GENERATED_DIR, `${libId}${ext}`);
+      fs.writeFileSync(filePath, gen.buffer);
+      run('INSERT INTO library (id, user_id, kind, title, prompt, path, mime, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', [
+        libId,
+        user.id,
+        'music',
+        text.slice(0, 90),
+        text,
+        filePath,
+        gen.mime,
+        JSON.stringify({ model: config().musicModel, seconds: gen.seconds }),
+        now(),
+      ]);
+      const assistantMessage = insertMessage({
+        chatId: chat.id,
+        userId: user.id,
+        role: 'assistant',
+        content: `Generated music track for the prompt: ${text}`,
+        attachments: [{ id: libId, kind: 'music', name: text.slice(0, 60), mime: gen.mime, url: `/api/library/${libId}/file` }],
+        model: config().musicModel,
+      });
+      return res.json({ chatId: chat.id, title: chat.title, userMessage, assistantMessage });
+    }
+
+    // ---- Regular chat with Groq ----
+    const documents = files
+      .filter((f) => f.kind === 'document' && f.extracted_text)
+      .map((f) => ({ name: f.name, text: f.extracted_text.slice(0, MAX_DOC_CHARS) }));
+    const images = files.filter((f) => f.kind === 'image');
+    const project = chat.project_id ? get('SELECT * FROM projects WHERE id = ? AND user_id = ?', [chat.project_id, user.id]) : null;
+
+    const systemPrompt = buildSystemPrompt({
+      language: requestedLanguage,
+      persona: user.persona || '',
+      projectInstructions: project?.instructions || '',
+      documents,
+      hasImages: images.length > 0,
+    });
+
+    const history = all('SELECT * FROM messages WHERE chat_id = ? ORDER BY created_at ASC', [chat.id]).slice(-20);
+    const groqMessages = [{ role: 'system', content: systemPrompt }];
+
+    for (const m of history) {
+      if (m.id === userMessage.id && images.length) {
+        const parts = [{ type: 'text', text: m.content || 'Please look at the attached image and describe it in detail.' }];
+        for (const image of images) {
+          const dataUrl = imageDataUrl(image);
+          if (dataUrl) parts.push({ type: 'image_url', image_url: { url: dataUrl } });
+        }
+        groqMessages.push({ role: 'user', content: parts });
+      } else if (m.content) {
+        groqMessages.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content });
+      }
+    }
+
+    const model = images.length ? config().visionModel : config().chatModel;
+    const controller = new AbortController();
+    let clientGone = false;
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        clientGone = true;
+        controller.abort();
+      }
+    });
+
+    const body = await groqChatStream({ model, messages: groqMessages, signal: controller.signal });
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    const send = (payload) => {
+      if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+    send({ type: 'meta', chatId: chat.id, title: chat.title, userMessage, model });
+
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let full = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newlineIndex;
+      while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, newlineIndex).trim();
+        buffer = buffer.slice(newlineIndex + 1);
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        try {
+          const json = JSON.parse(payload);
+          const delta = json?.choices?.[0]?.delta?.content || '';
+          if (delta) {
+            full += delta;
+            send({ type: 'delta', text: delta });
+          }
+        } catch {
+          /* ignore keep-alive fragments */
+        }
+      }
+    }
+
+    if (clientGone) {
+      if (full.trim()) {
+        insertMessage({ chatId: chat.id, userId: user.id, role: 'assistant', content: full, model });
+      }
+      return;
+    }
+
+    const assistantMessage = insertMessage({
+      chatId: chat.id,
+      userId: user.id,
+      role: 'assistant',
+      content: full || '(no response)',
+      model,
+    });
+    send({ type: 'done', message: assistantMessage, title: chat.title });
+    res.end();
+  } catch (err) {
+    if (res.headersSent) {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ type: 'error', error: err.code || 'chat_failed', message: err.message || 'The response failed.' })}\n\n`);
+        res.end();
+      }
+      return;
+    }
+    const status = err instanceof AppError ? err.status : 500;
+    res.status(status).json({
+      error: err.code || 'chat_failed',
+      message: err.message || 'Something went wrong while generating the answer.',
+      chatId: chat.id,
+      userMessage,
+    });
+  }
+});
+
+router.post('/voice/transcribe', rateLimit({ key: 'stt', max: 40, windowMs: 60_000 }), audioUpload.single('audio'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'no_audio', message: 'No audio was received.' });
+  const language = ['tr', 'de', 'en'].includes(String(req.body?.language)) ? String(req.body.language) : undefined;
+  const result = await transcribeAudio({
+    buffer: req.file.buffer,
+    mime: req.file.mimetype,
+    filename: req.file.originalname || 'voice.webm',
+    language,
+  });
+  if (!result.text) return res.status(422).json({ error: 'empty_transcript', message: 'No speech was detected in that recording.' });
+  res.json({ text: result.text, language: result.language || detectLanguage(result.text) });
+});
+
+router.post('/voice/tts', rateLimit({ key: 'tts', max: 60, windowMs: 60_000 }), async (req, res) => {
+  const text = String(req.body?.text || '').trim().slice(0, 4000);
+  if (!text) return res.status(400).json({ error: 'empty_text', message: 'There is nothing to read aloud.' });
+  const audio = await speak(text, req.body?.voice);
+  res.setHeader('Content-Type', 'audio/wav');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Length', String(audio.length));
+  res.send(audio);
+});
+
+export default router;
