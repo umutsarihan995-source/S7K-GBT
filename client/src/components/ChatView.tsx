@@ -9,6 +9,14 @@ import { useSpeech } from '../speech';
 import { unlockStore } from '../unlock';
 import * as I from './icons';
 
+function micErrorText(err: unknown, t: (key: string) => string): string {
+  const name = (err as { name?: string } | null)?.name || '';
+  if (name === 'NotAllowedError' || name === 'SecurityError') return t('mic.denied');
+  if (name === 'NotFoundError' || name === 'OverconstrainedError') return t('mic.missing');
+  if (typeof window !== 'undefined' && !window.isSecureContext) return t('mic.insecure');
+  return t('mic.failed');
+}
+
 const LockGlyph = () => (
   <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <rect x="5" y="11" width="14" height="10" rx="2" />
@@ -306,8 +314,8 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
       recorderRef.current = recorder;
       setRecording(true);
       setError(null);
-    } catch {
-      setError(t('chat.micDenied'));
+    } catch (err) {
+      setError(micErrorText(err, t));
     }
   }
 

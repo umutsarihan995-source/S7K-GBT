@@ -496,7 +496,13 @@ const de: Record<string, string> = {
   'err.generic': 'Etwas ist schiefgelaufen. Bitte versuche es erneut.',
 };
 
-export const dict: Record<UiLang, Record<string, string>> = { en, tr, de };
+import { extra } from './i18nExtra';
+
+export const dict: Record<UiLang, Record<string, string>> = {
+  en: { ...en, ...extra.en },
+  tr: { ...tr, ...extra.tr },
+  de: { ...de, ...extra.de },
+};
 
 export const VOICES = ['Fritz-PlayAI', 'Diana-PlayAI', 'Celeste-PlayAI', 'Arista-PlayAI', 'Mitch-PlayAI'];
 
