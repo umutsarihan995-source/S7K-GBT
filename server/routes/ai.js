@@ -155,7 +155,13 @@ router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), asyn
 
   try {
     if (mode === 'image') {
-      const gen = await generateImage({ prompt: text, size: typeof req.body?.size === 'string' ? req.body.size : '1024x1024' });
+      const source = files.find((file) => String(file.mime || '').startsWith('image/'));
+      const gen = await generateImage({
+        prompt: text,
+        image: source ? fs.readFileSync(source.path) : null,
+        imageMime: source?.mime,
+        steps: req.body?.steps,
+      });
       const libId = id();
       const ext = gen.mime.includes('jpeg') ? '.jpg' : gen.mime.includes('webp') ? '.webp' : '.png';
       const filePath = path.join(GENERATED_DIR, `${libId}${ext}`);
@@ -168,16 +174,21 @@ router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), asyn
         text,
         filePath,
         gen.mime,
-        JSON.stringify({ model: config().imageModel, revisedPrompt: gen.revisedPrompt || '' }),
+        JSON.stringify({
+          model: gen.model,
+          provider: gen.provider,
+          edited: Boolean(gen.edited),
+          sourceFileId: source?.id || null,
+        }),
         now(),
       ]);
       const assistantMessage = insertMessage({
         chatId: chat.id,
         userId: user.id,
         role: 'assistant',
-        content: `Generated image for the prompt: ${text}`,
+        content: gen.edited ? `Edited image with the instruction: ${text}` : `Generated image for the prompt: ${text}`,
         attachments: [{ id: libId, kind: 'image', name: text.slice(0, 60), mime: gen.mime, url: `/api/library/${libId}/file` }],
-        model: config().imageModel,
+        model: gen.model,
       });
       return res.json({ chatId: chat.id, title: chat.title, userMessage, assistantMessage });
     }
@@ -342,6 +353,7 @@ router.get('/diagnostics', async (req, res) => {
   res.json({
     groq: { ...(await groqDiagnostics()), resolvedChatModel: await resolveGroqModel('chat') },
     music: await musicDiagnostics({ probe: req.query?.probe === '1' }),
+    image: await imageDiagnostics({ probe: req.query?.probe === '1' || req.query?.probe === 'image' }),
     providers: providerStatus(),
   });
 });
