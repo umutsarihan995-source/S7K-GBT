@@ -25,8 +25,8 @@ export function config() {
     chatModel: process.env.GROQ_CHAT_MODEL || 'llama-3.3-70b-versatile',
     visionModel: process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b',
     sttModel: process.env.GROQ_STT_MODEL || 'whisper-large-v3-turbo',
-    ttsModel: process.env.GROQ_TTS_MODEL || 'playai-tts',
-    ttsVoice: process.env.GROQ_TTS_VOICE || 'Fritz-PlayAI',
+    ttsModel: process.env.GROQ_TTS_MODEL || 'canopylabs/orpheus-v1-english',
+    ttsVoice: process.env.GROQ_TTS_VOICE || 'troy',
     imageKey: process.env.IMAGE_API_KEY || '',
     imageAccountId: (process.env.IMAGE_ACCOUNT_ID || '').trim(),
     imageUrl: (process.env.IMAGE_API_URL || 'https://api.cloudflare.com/client/v4').replace(/\/+$/, ''),
@@ -326,10 +326,8 @@ export async function transcribeAudio({ buffer, mime, filename, language }) {
 }
 
 /**
- * Curated PlayAI voices exposed to the UI. Groq's PlayAI TTS model speaks English;
- * for Turkish/German the client uses the device speech engine instead of faking it.
+ * Real prebuilt Gemini TTS voices (multilingual: Turkish, German, English).
  */
-/** Real prebuilt Gemini TTS voices (multilingual: Turkish, German, English). */
 const GEMINI_VOICES = [
   { voice: 'Kore', label: 'Kore', tone: 'calm', gender: 'female' },
   { voice: 'Aoede', label: 'Aoede', tone: 'warm', gender: 'female' },
@@ -345,16 +343,20 @@ const GEMINI_VOICES = [
   { voice: 'Iapetus', label: 'Iapetus', tone: 'deep', gender: 'male' },
 ];
 
-/** Groq PlayAI voices — English only, kept as a working fallback. */
+/**
+ * Groq Orpheus voices (canopylabs/orpheus-v1-english) — English only. PlayAI was
+ * decommissioned by Groq, so these are the currently served real TTS voices.
+ */
 const GROQ_VOICES = [
-  { id: 'Fritz-PlayAI', label: 'Fritz', tone: 'energetic', gender: 'male' },
-  { id: 'Diana-PlayAI', label: 'Diana', tone: 'friendly', gender: 'female' },
-  { id: 'Celeste-PlayAI', label: 'Celeste', tone: 'warm', gender: 'female' },
-  { id: 'Arista-PlayAI', label: 'Arista', tone: 'clear', gender: 'female' },
-  { id: 'Mitch-PlayAI', label: 'Mitch', tone: 'calm', gender: 'male' },
-  { id: 'Atlas-PlayAI', label: 'Atlas', tone: 'deep', gender: 'male' },
-  { id: 'Judy-PlayAI', label: 'Judy', tone: 'bright', gender: 'female' },
+  { id: 'autumn', label: 'Autumn', tone: 'warm', gender: 'female' },
+  { id: 'diana', label: 'Diana', tone: 'friendly', gender: 'female' },
+  { id: 'hannah', label: 'Hannah', tone: 'calm', gender: 'female' },
+  { id: 'austin', label: 'Austin', tone: 'energetic', gender: 'male' },
+  { id: 'daniel', label: 'Daniel', tone: 'professional', gender: 'male' },
+  { id: 'troy', label: 'Troy', tone: 'deep', gender: 'male' },
 ];
+const GROQ_VOICE_IDS = new Set(GROQ_VOICES.map((v) => v.id));
+const GROQ_TTS_MAX_CHARS = 190; // Orpheus accepts at most 200 characters per request.
 
 /**
  * Voices the signed-in user can actually play. Only providers whose key is present
@@ -385,7 +387,7 @@ export function voiceCatalog() {
   return {
     available: voices.length > 0,
     providers: { gemini, groq, device: true },
-    provider: gemini ? 'google-gemini-tts' : groq ? 'groq-playai' : 'none',
+    provider: gemini ? 'google-gemini-tts' : groq ? 'groq-orpheus' : 'none',
     model: gemini ? c.geminiTtsModel : groq ? c.ttsModel : null,
     defaultVoice: gemini ? `gemini:${c.geminiVoice}` : groq ? c.ttsVoice : '',
     languages: gemini ? ['tr', 'en', 'de'] : groq ? ['en'] : [],
@@ -477,12 +479,12 @@ async function geminiSpeechChunk(text, voiceName) {
       );
     }
     if (res.status === 429) throw new AppError(429, 'tts_rate_limited', 'Gemini TTS rate limit reached. Please wait a moment and try again.');
-    throw new AppError(502, 'tts_failed', `Gemini TTS failed (${res.status}). ${detail.slice(0, 180)}`);
+    throw new AppError(503, 'tts_failed', `Gemini TTS failed (${res.status}). ${detail.slice(0, 180)}`);
   }
   const data = await res.json().catch(() => null);
   const parts = data?.candidates?.[0]?.content?.parts || [];
   const audioPart = parts.find((part) => part?.inlineData?.data);
-  if (!audioPart) throw new AppError(502, 'tts_empty', 'Gemini TTS returned no audio for that text.');
+  if (!audioPart) throw new AppError(503, 'tts_empty', 'Gemini TTS returned no audio for that text.');
   const mime = String(audioPart.inlineData.mimeType || 'audio/L16;codec=pcm;rate=24000');
   const rate = Number((/rate=(\d+)/.exec(mime) || [])[1] || 24000);
   return { pcm: Buffer.from(audioPart.inlineData.data, 'base64'), rate };
@@ -509,6 +511,87 @@ export async function geminiSpeak(text, voiceName) {
   };
 }
 
+/** Read the fmt/data chunks of a WAV buffer so several Orpheus parts can be joined. */
+function parseWav(buffer) {
+  if (!buffer || buffer.length < 44 || buffer.slice(0, 4).toString('ascii') !== 'RIFF') return null;
+  let offset = 12;
+  let format = null;
+  let data = null;
+  while (offset + 8 <= buffer.length) {
+    const id = buffer.slice(offset, offset + 4).toString('ascii');
+    const size = buffer.readUInt32LE(offset + 4);
+    const start = offset + 8;
+    if (id === 'fmt ' && start + 16 <= buffer.length) {
+      format = {
+        channels: buffer.readUInt16LE(start + 2),
+        rate: buffer.readUInt32LE(start + 4),
+        bits: buffer.readUInt16LE(start + 14),
+      };
+    } else if (id === 'data') {
+      data = buffer.slice(start, Math.min(start + size, buffer.length));
+      break;
+    }
+    offset = start + size + (size % 2);
+  }
+  if (!format || !data) return null;
+  return { ...format, pcm: data };
+}
+
+async function groqSpeechChunk(text, voice, model) {
+  const c = config();
+  const res = await fetch(`${GROQ_BASE}/audio/speech`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${c.groqKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, voice, input: text, response_format: 'wav' }),
+  });
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => '')).slice(0, 240);
+    if (res.status === 401 || res.status === 403) {
+      throw new AppError(503, 'tts_auth_failed', `Groq TTS rejected the request (${res.status}). Check GROQ_API_KEY. ${detail}`);
+    }
+    if (res.status === 429) {
+      throw new AppError(429, 'tts_rate_limited', 'Groq TTS rate limit reached. Please wait a moment and try again.');
+    }
+    throw new AppError(503, 'tts_failed', `Groq TTS failed (${res.status}). ${detail}`);
+  }
+  const buffer = Buffer.from(await res.arrayBuffer());
+  if (!buffer.length) throw new AppError(503, 'tts_empty', 'Groq TTS returned no audio for that text.');
+  return buffer;
+}
+
+/**
+ * Groq Orpheus TTS: limited to 200 chars per call, so long replies are split and
+ * the resulting WAV parts are merged into one continuous audio file.
+ */
+async function groqSpeak(text, voice) {
+  const c = config();
+  const model = c.ttsModel;
+  const voiceId = GROQ_VOICE_IDS.has(voice) ? voice : GROQ_VOICE_IDS.has(c.ttsVoice) ? c.ttsVoice : 'troy';
+  const chunks = splitForTts(text, GROQ_TTS_MAX_CHARS);
+  if (!chunks.length) throw new AppError(400, 'empty_speech', 'There is no text to read aloud.');
+  const parts = [];
+  for (const chunk of chunks) {
+    parts.push(parseWav(await groqSpeechChunk(chunk, voiceId, model)));
+  }
+  const valid = parts.filter(Boolean);
+  if (!valid.length) throw new AppError(503, 'tts_empty', 'Groq TTS returned no playable audio for that text.');
+  const first = valid[0];
+  const sameFormat = valid.every(
+    (p) => p.rate === first.rate && p.channels === first.channels && p.bits === first.bits,
+  );
+  const buffer = sameFormat
+    ? pcmToWav(Buffer.concat(valid.map((p) => p.pcm)), first.rate, first.channels, first.bits)
+    : pcmToWav(valid[0].pcm, first.rate, first.channels, first.bits);
+  return {
+    buffer,
+    mime: 'audio/wav',
+    provider: 'groq',
+    model,
+    voice: voiceId,
+    chunks: chunks.length,
+  };
+}
+
 /**
  * Generate speech with a real provider. Gemini TTS is used when configured (the only
  * option that speaks Turkish, German and English naturally); Groq PlayAI stays as an
@@ -518,37 +601,17 @@ export async function speak(text, voice = '', lang = 'en') {
   const c = config();
   const input = String(text || '').trim();
   if (!input) throw new AppError(400, 'empty_speech', 'There is no text to read aloud.');
-  const wantsGemini = String(voice).startsWith('gemini:');
-  const wantsGroq = /-PlayAI$/i.test(String(voice));
+  const requested = String(voice || '');
+  const wantsGemini = requested.startsWith('gemini:');
+  const wantsGroq = GROQ_VOICE_IDS.has(requested);
 
   if (c.geminiKey && !wantsGroq) {
-    const voiceName = wantsGemini ? String(voice).slice('gemini:'.length) : c.geminiVoice;
+    const voiceName = wantsGemini ? requested.slice('gemini:'.length) : c.geminiVoice;
     return geminiSpeak(input, voiceName);
   }
 
   if (c.groqKey) {
-    const res = await fetch(`${GROQ_BASE}/audio/speech`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${c.groqKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: c.ttsModel,
-        voice: wantsGroq ? voice : c.ttsVoice,
-        input: input.slice(0, 4000),
-        response_format: 'wav',
-      }),
-    });
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      throw new AppError(502, 'speech_failed', `Speech generation failed (${res.status}). ${detail.slice(0, 200)}`);
-    }
-    return {
-      buffer: Buffer.from(await res.arrayBuffer()),
-      mime: 'audio/wav',
-      provider: 'groq',
-      model: c.ttsModel,
-      voice: wantsGroq ? voice : c.ttsVoice,
-      chunks: 1,
-    };
+    return groqSpeak(input, requested);
   }
 
   throw new AppError(
