@@ -1,26 +1,83 @@
-import { useState } from 'react';
-import { api } from '../api';
+import { useEffect, useMemo, useState } from 'react';
+import { api, type VoiceCatalog } from '../api';
 import { useApp } from '../context';
 import { LANG_OPTIONS, VOICES } from '../i18n';
-import { IconCheck, IconGlobe, IconMoon, IconSun } from './icons';
+import { SPEECH_RATES, getSpeechRate, setSpeechRate, type SpeechRate, primeSpeechUnlock } from '../speech';
+import { IconCheck, IconGlobe, IconMoon, IconSun, IconVolume } from './icons';
 
 export default function CustomizeView() {
   const app = useApp();
-  const { t } = app;
+  const { t, uiLang } = app;
   const [persona, setPersona] = useState(app.user.persona || '');
-  const [voice, setVoice] = useState(app.user.voice || VOICES[0]);
+  const [catalog, setCatalog] = useState<VoiceCatalog | null>(null);
+  const [voice, setVoice] = useState(app.user.voice || '');
+  const [rate, setRate] = useState<SpeechRate>(getSpeechRate());
   const [saving, setSaving] = useState(false);
+  const [previewing, setPreviewing] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .voices()
+      .then((data) => {
+        if (cancelled) return;
+        setCatalog(data);
+        // Keep a saved voice that still exists; otherwise use the provider default.
+        const usable = data.available && data.voices.some((option) => option.id === data.defaultVoice);
+        if (!app.user.voice && usable) setVoice(data.defaultVoice);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [app.user.voice]);
+
+  const voicesForLang = useMemo(() => {
+    const all = catalog?.available ? catalog.voices : [];
+    const matching = all.filter((option) => (option.languages || ['en']).includes(uiLang));
+    if (matching.length) return matching;
+    // English voices can still read English; show them instead of an empty list.
+    return all.filter((option) => (option.languages || ['en']).includes('en'));
+  }, [catalog, uiLang]);
+
+  const selectedVoice = voicesForLang.some((option) => option.id === voice) ? voice : '';
 
   async function save() {
     setSaving(true);
     try {
-      const data = await api.updateMe({ persona: persona.trim(), voice });
+      const data = await api.updateMe({ persona: persona.trim(), voice: selectedVoice || VOICES[0] });
       app.setUser(data.user);
+      setSpeechRate(rate);
       app.toast(t('customize.saved'), 'success');
     } catch (err) {
       app.toast(app.errorText(err), 'error');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function preview(voiceId: string) {
+    primeSpeechUnlock();
+    setPreviewError(null);
+    setPreviewing(voiceId);
+    try {
+      const blob = await api.previewVoice(voiceId, uiLang);
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.onended = () => {
+        URL.revokeObjectURL(url);
+        setPreviewing(null);
+      };
+      audio.onerror = () => {
+        URL.revokeObjectURL(url);
+        setPreviewing(null);
+        setPreviewError(t('voice.failAudio'));
+      };
+      await audio.play();
+    } catch (err) {
+      setPreviewing(null);
+      setPreviewError(app.errorText(err));
     }
   }
 
@@ -84,17 +141,75 @@ export default function CustomizeView() {
           />
         </label>
 
-        <label className="field">
+        <div className="field">
           <span className="label">{t('customize.voice')}</span>
-          <select className="select" value={voice} onChange={(event) => setVoice(event.target.value)}>
-            {VOICES.map((option) => (
-              <option key={option} value={option}>
-                {option}
-              </option>
-            ))}
-          </select>
+          {voicesForLang.length === 0 ? (
+            <p className="muted">
+              {catalog?.hint || t('voice.noneForLang')}
+            </p>
+          ) : (
+            <div className="voice-list" role="radiogroup" aria-label={t('customize.voice')}>
+              {voicesForLang.map((option) => {
+                const active = selectedVoice === option.id;
+                return (
+                  <div key={option.id} className={`voice-row ${active ? 'active' : ''}`}>
+                    <button
+                      className="voice-pick"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => setVoice(option.id)}
+                    >
+                      <span className={`voice-dot ${active ? 'on' : ''}`} />
+                      <span className="voice-meta">
+                        <strong>
+                          {option.label}
+                          {option.gender ? ` · ${option.gender === 'male' ? t('voice.male') : t('voice.female')}` : ''}
+                        </strong>
+                        <small>
+                          {option.tone ? t(`tone.${option.tone}`) : ''}
+                          {option.provider ? ` · ${option.provider}` : ''}
+                        </small>
+                      </span>
+                    </button>
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => void preview(option.id)}
+                      disabled={previewing === option.id}
+                      aria-label={`${t('voice.preview')}: ${option.label}`}
+                      title={t('voice.preview')}
+                    >
+                      {previewing === option.id ? <span className="spinner" /> : <IconVolume size={14} />}
+                      {previewing === option.id ? t('voice.previewing') : t('voice.preview')}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {previewError && <p className="error-text">{previewError}</p>}
           <p className="muted">{t('customize.voiceHint')}</p>
-        </label>
+          {catalog && !catalog.available && (
+            <p className="muted">{t('voice.needGemini')}</p>
+          )}
+        </div>
+
+        <div className="field">
+          <span className="label">{t('voice.speed')}</span>
+          <div className="row">
+            {SPEECH_RATES.map((value) => (
+              <button
+                key={value}
+                className={`chip ${rate === value ? 'active' : ''}`}
+                onClick={() => {
+                  setRate(value);
+                  setSpeechRate(value);
+                }}
+              >
+                {value}x
+              </button>
+            ))}
+          </div>
+        </div>
 
         <div className="row">
           <button className="btn btn-primary" disabled={saving} onClick={() => void save()}>
