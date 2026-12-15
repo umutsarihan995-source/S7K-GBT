@@ -73,6 +73,8 @@ export interface VoiceOption {
   label: string;
   tone: string;
   gender: string;
+  provider?: string;
+  languages?: string[];
 }
 
 export interface VoiceCatalog {
@@ -81,6 +83,8 @@ export interface VoiceCatalog {
   model: string;
   defaultVoice: string;
   languages: string[];
+  hint?: string;
+  providers?: string[];
   voices: VoiceOption[];
 }
 
@@ -345,6 +349,29 @@ export const api = {
       const data = await res.json().catch(() => null);
       throw new ApiError(
         (data as { message?: string })?.message || 'Speech failed',
+        (data as { error?: string })?.error || 'speech_failed',
+        res.status,
+      );
+    }
+    return res.blob();
+  },
+
+  previewVoice: async (voice: string, language?: string): Promise<Blob> => {
+    let res: Response;
+    try {
+      res = await fetch('/api/voice/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ voice, language }),
+      });
+    } catch {
+      throw new ApiError('Network error', 'network', 0);
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      throw new ApiError(
+        (data as { message?: string })?.message || 'Voice preview failed',
         (data as { error?: string })?.error || 'speech_failed',
         res.status,
       );
