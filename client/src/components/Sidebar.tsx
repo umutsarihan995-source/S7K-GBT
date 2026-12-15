@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useApp } from '../context';
 import type { View } from '../context';
 import {
@@ -14,6 +15,8 @@ import {
   IconX,
 } from './icons';
 
+type ConfirmKind = 'signout' | 'switch';
+
 const NAV: { view: View; labelKey: string; Icon: typeof IconChat }[] = [
   { view: 'chat', labelKey: 'nav.chat', Icon: IconChat },
   { view: 'history', labelKey: 'nav.history', Icon: IconHistory },
@@ -27,6 +30,20 @@ const NAV: { view: View; labelKey: string; Icon: typeof IconChat }[] = [
 export default function Sidebar({ open, onClose, onSettings }: { open: boolean; onClose: () => void; onSettings: () => void }) {
   const app = useApp();
   const { t } = app;
+  const [confirm, setConfirm] = useState<ConfirmKind | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function runConfirm() {
+    if (!confirm || busy) return;
+    setBusy(true);
+    try {
+      await app.signOut();
+    } finally {
+      setBusy(false);
+      setConfirm(null);
+      onClose();
+    }
+  }
   const initials = app.user.name
     .split(/\s+/)
     .filter(Boolean)
@@ -35,6 +52,7 @@ export default function Sidebar({ open, onClose, onSettings }: { open: boolean; 
     .join('');
 
   return (
+    <>
     <aside className={`sidebar ${open ? 'open' : ''}`} aria-hidden={!open && undefined}>
       <div className="sidebar-head">
         <div className="brand">
@@ -74,9 +92,23 @@ export default function Sidebar({ open, onClose, onSettings }: { open: boolean; 
               <span>{t(labelKey)}</span>
             </button>
           ))}
-          <button className="nav-item" onClick={onSettings}>
+          <button
+            className={`nav-item ${app.view === 'settings' ? 'active' : ''}`}
+            onClick={() => {
+              onSettings();
+              onClose();
+            }}
+          >
             <IconSettings size={17} />
             <span>{t('nav.settings')}</span>
+          </button>
+          <button className="nav-item" onClick={() => setConfirm('switch')}>
+            <IconUser size={17} />
+            <span>{t('nav.switchAccount')}</span>
+          </button>
+          <button className="nav-item nav-danger" onClick={() => setConfirm('signout')}>
+            <IconLogout size={17} />
+            <span>{t('nav.signOut')}</span>
           </button>
         </nav>
 
@@ -112,15 +144,50 @@ export default function Sidebar({ open, onClose, onSettings }: { open: boolean; 
         </div>
         <button
           className="btn-icon"
-          aria-label={t('profile.signOut')}
-          title={t('profile.signOut')}
-          onClick={async () => {
-            await app.signOut();
-          }}
+          aria-label={t('nav.signOut')}
+          title={t('nav.signOut')}
+          onClick={() => setConfirm('signout')}
         >
           <IconLogout />
         </button>
       </div>
     </aside>
+
+    {confirm && (
+      <div className="modal-backdrop show" onClick={() => !busy && setConfirm(null)}>
+        <div
+          className="modal confirm-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label={confirm === 'signout' ? t('nav.signOutTitle') : t('nav.switchTitle')}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div className="modal-head">
+            <strong>{confirm === 'signout' ? t('nav.signOutTitle') : t('nav.switchTitle')}</strong>
+            <button
+              className="btn-icon"
+              onClick={() => setConfirm(null)}
+              aria-label={t('common.close')}
+              disabled={busy}
+            >
+              <IconX />
+            </button>
+          </div>
+          <p className="muted">
+            {confirm === 'signout' ? t('nav.signOutBody') : t('nav.switchBody')}
+          </p>
+          <div className="row confirm-actions">
+            <button className="btn btn-ghost" onClick={() => setConfirm(null)} disabled={busy}>
+              {t('common.cancel')}
+            </button>
+            <button className="btn btn-primary" onClick={() => void runConfirm()} disabled={busy}>
+              {busy ? <span className="spinner" /> : null}
+              {confirm === 'signout' ? t('nav.signOut') : t('nav.continue')}
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
+    </>
   );
 }
