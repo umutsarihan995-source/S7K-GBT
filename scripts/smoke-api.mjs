@@ -147,7 +147,23 @@ try {
   check('chat archived', archived.data?.chat?.archived === true);
 
   const voices = await api('/api/voice/voices');
-  check('voice catalogue available', Array.isArray(voices.data?.voices) && voices.data.voices.length > 0);
+  const catalog = voices.data || {};
+  check(
+    'voice catalogue shape is valid',
+    Array.isArray(catalog.voices) && typeof catalog.providers === 'object' && catalog.providers?.device === true,
+  );
+  check(
+    'voice catalogue only lists configured providers',
+    catalog.voices.every((voice) => catalog.providers?.[voice.provider] === true),
+  );
+  const configuredCloud = Boolean(catalog.providers?.gemini || catalog.providers?.groq);
+  check(
+    'voice catalogue voices match configured providers',
+    configuredCloud ? catalog.voices.length > 0 : catalog.voices.length === 0,
+  );
+
+  const emptyPreview = await api('/api/voice/preview', { method: 'POST', body: {} });
+  check('voice preview requires a voice', emptyPreview.status === 400);
 
   const removed = await api(`/api/chats/${chatId}`, { method: 'DELETE' });
   check('chat deleted', removed.data?.ok === true);
