@@ -5,6 +5,36 @@ export type SpeechState = 'idle' | 'loading' | 'playing' | 'paused';
 
 export const SPEECH_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
 
+export type SpeechRate = (typeof SPEECH_RATES)[number];
+
+const RATE_KEY = 's7k.speechRate';
+const RATE_EVENT = 's7k-rate-change';
+
+export function getSpeechRate(): SpeechRate {
+  try {
+    const raw = Number(localStorage.getItem(RATE_KEY));
+    if ((SPEECH_RATES as readonly number[]).includes(raw)) return raw as SpeechRate;
+  } catch {
+    /* storage unavailable */
+  }
+  return 1;
+}
+
+export function setSpeechRate(rate: SpeechRate): void {
+  try {
+    localStorage.setItem(RATE_KEY, String(rate));
+  } catch {
+    /* storage unavailable */
+  }
+  window.dispatchEvent(new CustomEvent(RATE_EVENT, { detail: rate }));
+}
+
+export function onSpeechRateChange(handler: (rate: SpeechRate) => void): () => void {
+  const listener = (event: Event) => handler((event as CustomEvent<SpeechRate>).detail);
+  window.addEventListener(RATE_EVENT, listener);
+  return () => window.removeEventListener(RATE_EVENT, listener);
+}
+
 export interface VoiceChoice {
   id: string;
   label: string;
@@ -49,10 +79,6 @@ function chunkForDevice(text: string, maxLen = 220): string[] {
   }
   if (current.trim()) chunks.push(current.trim());
   return chunks.filter(Boolean);
-}
-
-function deviceVoicesFor(lang: UiLang): VoiceChoice[] {
-  return [];
 }
 
 function getDeviceVoices(lang: UiLang): VoiceChoice[] {
