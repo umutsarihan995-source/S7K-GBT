@@ -12,7 +12,7 @@
     "build": "vite build",
     "start": "node server/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node scripts/test-api.mjs"
+    "test": "node scripts/smoke-api.mjs"
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",
