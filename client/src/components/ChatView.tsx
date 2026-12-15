@@ -5,7 +5,7 @@ import MessageBubble from './MessageBubble';
 import ChatMenu from './ChatMenu';
 import BackgroundPicker from './BackgroundPicker';
 import { backgroundStyle, parseBackground } from '../background';
-import { useSpeech } from '../speech';
+import { SPEECH_RATES, getSpeechRate, onSpeechRateChange, setSpeechRate, useSpeech, type SpeechRate } from '../speech';
 import { unlockStore } from '../unlock';
 import * as I from './icons';
 
@@ -71,6 +71,9 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
   const [imageSize, setImageSize] = useState('1024x1024');
   const [duration, setDuration] = useState(60);
   const [cameraOpen, setCameraOpen] = useState(false);
+  const [cameraStarting, setCameraStarting] = useState(false);
+  const [captured, setCaptured] = useState<{ blob: Blob; url: string } | null>(null);
+  const [rate, setRate] = useState<SpeechRate>(getSpeechRate());
   const [chatMeta, setChatMeta] = useState<Chat | null>(null);
   const [bgOpen, setBgOpen] = useState(false);
   const [locked, setLocked] = useState(false);
@@ -86,6 +89,8 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const cameraFileRef = useRef<HTMLInputElement>(null);
+  const galleryRef = useRef<HTMLInputElement>(null);
+  const replacePhotoRef = useRef(false);
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -166,6 +171,17 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
     [],
   );
 
+  useEffect(() => onSpeechRateChange(setRate), []);
+
+  useEffect(() => {
+    if (!cameraOpen) return;
+    const video = videoRef.current;
+    const stream = streamRef.current;
+    if (!video || !stream) return;
+    video.srcObject = stream;
+    void video.play().catch(() => undefined);
+  }, [cameraOpen]);
+
   async function addFiles(files: File[]) {
     for (const file of files) {
       if (file.size > 25 * 1024 * 1024) {
@@ -182,6 +198,16 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
         setBusy(null);
       }
     }
+  }
+
+  async function pickImage(files: File[]) {
+    const images = files.filter((file) => file.type.startsWith('image/'));
+    if (!images.length) return;
+    if (replacePhotoRef.current) {
+      setAttachments((prev) => prev.filter((item) => item.kind !== 'image'));
+      replacePhotoRef.current = false;
+    }
+    await addFiles(images);
   }
 
   async function send(override?: string) {
@@ -318,45 +344,97 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
     }
   }
 
-  async function openCamera() {
-    if (!navigator.mediaDevices?.getUserMedia) {
-      cameraFileRef.current?.click();
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
-      streamRef.current = stream;
-      setCameraOpen(true);
-      setTimeout(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          void videoRef.current.play().catch(() => undefined);
-        }
-      }, 60);
-    } catch {
-      setError(t('chat.cameraDenied'));
-      cameraFileRef.current?.click();
-    }
-  }
-
   function closeCamera() {
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     setCameraOpen(false);
+    setCameraStarting(false);
+  }
+
+  function closeCaptured() {
+    if (captured) URL.revokeObjectURL(captured.url);
+    setCaptured(null);
+  }
+
+  async function openCamera() {
+    setError(null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setError(t('chat.cameraUnsupported'));
+      return;
+    }
+    closeCamera();
+    setCameraStarting(true);
+    // Prefer the rear camera at the highest practical resolution, then fall back.
+    const attempts: MediaStreamConstraints[] = [
+      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 4096 }, height: { ideal: 2304 } }, audio: false },
+      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false },
+      { video: { facingMode: { ideal: 'environment' } }, audio: false },
+      { video: true, audio: false },
+    ];
+    let stream: MediaStream | null = null;
+    let blocked = false;
+    for (const constraints of attempts) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        break;
+      } catch (err) {
+        const name = (err as { name?: string } | null)?.name || '';
+        if (name === 'NotAllowedError' || name === 'SecurityError') {
+          blocked = true;
+          break;
+        }
+      }
+    }
+    if (!stream) {
+      setCameraStarting(false);
+      setError(blocked ? t('chat.cameraDenied') : t('chat.cameraFailed'));
+      return;
+    }
+    // Continuous autofocus and exposure when the device exposes them.
+    const track = stream.getVideoTracks()[0];
+    if (track && typeof track.getCapabilities === 'function' && typeof track.applyConstraints === 'function') {
+      try {
+        const caps = track.getCapabilities() as Record<string, unknown>;
+        const focus = caps.focusMode as string[] | undefined;
+        const exposure = caps.exposureMode as string[] | undefined;
+        const advanced: Record<string, unknown>[] = [];
+        if (Array.isArray(focus) && focus.includes('continuous')) advanced.push({ focusMode: 'continuous' });
+        if (Array.isArray(exposure) && exposure.includes('continuous')) advanced.push({ exposureMode: 'continuous' });
+        if (advanced.length) await track.applyConstraints({ advanced } as MediaTrackConstraints);
+      } catch {
+        /* optional camera enhancements are not supported everywhere */
+      }
+    }
+    streamRef.current = stream;
+    setCameraStarting(false);
+    setCameraOpen(true);
   }
 
   async function capturePhoto() {
     const video = videoRef.current;
-    if (!video) return;
+    if (!video || !video.videoWidth) return;
     const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth || 1280;
-    canvas.height = video.videoHeight || 720;
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.9));
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.95));
     closeCamera();
-    if (blob) await addFiles([new File([blob], `photo-${Date.now()}.jpg`, { type: 'image/jpeg' })]);
+    if (!blob) return;
+    setCaptured({ blob, url: URL.createObjectURL(blob) });
+  }
+
+  async function useCapturedPhoto() {
+    if (!captured) return;
+    const file = new File([captured.blob], `photo-${Date.now()}.jpg`, { type: 'image/jpeg' });
+    closeCaptured();
+    await addFiles([file]);
+  }
+
+  async function retakePhoto() {
+    closeCaptured();
+    await openCamera();
   }
 
   function stopStreaming() {
@@ -571,19 +649,42 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
         </div>
       )}
 
-      {speech.speaking && (
+      {(speech.speaking || speech.canReplay) && (
         <div className="voice-bar">
           <span className="voice-bar-label">
             {speech.state === 'loading' ? t('voice.loading') : t('voice.title')}
           </span>
-          {speech.state === 'playing' ? (
-            <button className="btn ghost" onClick={speech.pause}>{t('voice.pause')}</button>
-          ) : (
-            <button className="btn ghost" onClick={speech.resume} disabled={speech.state === 'loading'}>
-              {t('voice.resume')}
-            </button>
-          )}
-          <button className="btn ghost" onClick={speech.stop}>{t('voice.stop')}</button>
+          <div className="voice-bar-actions">
+            {speech.state === 'playing' && (
+              <button className="btn ghost" onClick={speech.pause}>{t('voice.pause')}</button>
+            )}
+            {(speech.state === 'paused' || speech.state === 'loading') && (
+              <button className="btn ghost" onClick={speech.resume} disabled={speech.state === 'loading'}>
+                {t('voice.resume')}
+              </button>
+            )}
+            {speech.canReplay && (
+              <button className="btn ghost" onClick={speech.replay}>{t('voice.replay')}</button>
+            )}
+            {speech.speaking && (
+              <button className="btn ghost" onClick={speech.stop}>{t('voice.stop')}</button>
+            )}
+            <select
+              className="select voice-rate"
+              aria-label={t('voice.speed')}
+              title={t('voice.speed')}
+              value={rate}
+              onChange={(event) => {
+                const next = Number(event.target.value) as SpeechRate;
+                setRate(next);
+                setSpeechRate(next);
+              }}
+            >
+              {SPEECH_RATES.map((value) => (
+                <option key={value} value={value}>{value}x</option>
+              ))}
+            </select>
+          </div>
         </div>
       )}
 
@@ -601,6 +702,39 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
           {busy && (
             <div className="banner">
               <span className="spinner" /> <span>{busy}</span>
+            </div>
+          )}
+
+          {attachments.some((file) => file.kind === 'image') && (
+            <div className="photo-preview-row">
+              {attachments
+                .filter((file) => file.kind === 'image')
+                .map((file) => (
+                  <div key={file.id} className="photo-thumb-wrap">
+                    <img className="photo-thumb" src={file.url} alt={file.name} />
+                    <div className="photo-thumb-actions">
+                      <button
+                        className="photo-action"
+                        onClick={() => {
+                          replacePhotoRef.current = true;
+                          galleryRef.current?.click();
+                        }}
+                        aria-label={t('chat.replacePhoto')}
+                        title={t('chat.replacePhoto')}
+                      >
+                        <I.IconImage size={14} /> {t('chat.replacePhoto')}
+                      </button>
+                      <button
+                        className="photo-action"
+                        onClick={() => setAttachments((prev) => prev.filter((item) => item.id !== file.id))}
+                        aria-label={t('chat.removePhoto')}
+                        title={t('chat.removePhoto')}
+                      >
+                        <I.IconX size={14} /> {t('chat.removePhoto')}
+                      </button>
+                    </div>
+                  </div>
+                ))}
             </div>
           )}
 
@@ -675,6 +809,18 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
                   </button>
                   <button className="btn-icon" onClick={() => void openCamera()} aria-label={t('chat.camera')} title={t('chat.camera')}>
                     <I.IconCamera />
+                  </button>
+                  <button
+                    className="btn-icon tool-labeled"
+                    onClick={() => {
+                      replacePhotoRef.current = attachments.some((file) => file.kind === 'image');
+                      galleryRef.current?.click();
+                    }}
+                    aria-label={t('chat.gallery')}
+                    title={t('chat.gallery')}
+                  >
+                    <I.IconImage size={16} />
+                    <span className="tool-label">{t('chat.gallery')}</span>
                   </button>
                   <button
                     className={`btn-icon ${recording ? 'active' : ''}`}
@@ -762,6 +908,17 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
             void addFiles(files);
           }}
         />
+        <input
+          ref={galleryRef}
+          type="file"
+          className="sr-only"
+          accept="image/jpeg,image/png,image/webp"
+          onChange={(event) => {
+            const files = Array.from(event.target.files || []);
+            event.target.value = '';
+            void pickImage(files);
+          }}
+        />
       </div>
 
       <BackgroundPicker
@@ -781,14 +938,43 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
               </button>
             </div>
             <div className="camera-stage">
-              <video ref={videoRef} playsInline muted />
+              {cameraStarting ? (
+                <div className="empty"><span className="spinner" /> {t('chat.cameraStarting')}</div>
+              ) : (
+                <video ref={videoRef} playsInline muted autoPlay />
+              )}
             </div>
             <div className="row">
-              <button className="btn btn-primary" onClick={() => void capturePhoto()}>
+              <button className="btn btn-primary" onClick={() => void capturePhoto()} disabled={cameraStarting}>
                 <I.IconCamera size={16} /> {t('chat.capture')}
               </button>
               <button className="btn btn-ghost" onClick={closeCamera}>
                 {t('common.cancel')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {captured && (
+        <div className="modal-backdrop show" onClick={closeCaptured}>
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-head">
+              <strong>{t('chat.photo')}</strong>
+              <button className="btn-icon" onClick={closeCaptured} aria-label={t('common.close')}>
+                <I.IconX />
+              </button>
+            </div>
+            <p className="muted">{t('chat.captureReview')}</p>
+            <div className="camera-review">
+              <img src={captured.url} alt={t('chat.photo')} />
+            </div>
+            <div className="row">
+              <button className="btn btn-primary" onClick={() => void useCapturedPhoto()}>
+                <I.IconCheck size={16} /> {t('chat.usePhoto')}
+              </button>
+              <button className="btn btn-ghost" onClick={() => void retakePhoto()}>
+                <I.IconCamera size={16} /> {t('chat.retake')}
               </button>
             </div>
           </div>
