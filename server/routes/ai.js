@@ -16,6 +16,7 @@ import {
   musicDiagnostics,
   groqChatStream,
   groqDiagnostics,
+  maxImagesForModel,
   providerStatus,
   resolveGroqModel,
   resolveVisionModel,
@@ -254,45 +255,50 @@ router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), asyn
     const images = files.filter((f) => f.kind === 'image');
     const project = chat.project_id ? get('SELECT * FROM projects WHERE id = ? AND user_id = ?', [chat.project_id, user.id]) : null;
 
-    const systemPrompt = buildSystemPrompt({
-      language: requestedLanguage,
-      persona: user.persona || '',
-      projectInstructions: project?.instructions || '',
-      documents,
-      hasImages: images.length > 0,
-    });
-
-    const history = all('SELECT * FROM messages WHERE chat_id = ? ORDER BY created_at ASC', [chat.id]).slice(-20);
-    const groqMessages = [{ role: 'system', content: systemPrompt }];
-
-    for (const m of history) {
-      if (m.id === userMessage.id && images.length) {
-        // The user's question travels together with the photo to the vision model.
-        const parts = [{ type: 'text', text: m.content || 'Please look at the attached image and describe it in detail.' }];
-        for (const image of images) {
-          parts.push({ type: 'image_url', image_url: { url: imageDataUrl(image) } });
-        }
-        groqMessages.push({ role: 'user', content: parts });
-      } else if (m.content) {
-        groqMessages.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content });
-      }
-    }
-
     // A photo must only ever reach a vision-capable model. When this Groq account has
     // none, fail with a clear message before streaming instead of sending the image
     // to a text-only model (which answered without looking at it).
     let model;
+    let visionImages = [];
     if (images.length) {
       model = await resolveVisionModel();
       if (!model) {
         throw new AppError(
           503,
           'vision_model_missing',
-          'Photo analysis needs a vision-capable Groq model, but none is available for this account. Set GROQ_VISION_MODEL to a vision model such as meta-llama/llama-4-scout-17b-16e-instruct.',
+          'Photo analysis needs a vision-capable Groq model, but none is available for this account. Set GROQ_VISION_MODEL to a vision model such as qwen/qwen3.8-27b.',
         );
       }
+      visionImages = images.slice(0, maxImagesForModel(model));
     } else {
       model = await resolveGroqModel('chat');
+    }
+
+    let systemPrompt = buildSystemPrompt({
+      language: requestedLanguage,
+      persona: user.persona || '',
+      projectInstructions: project?.instructions || '',
+      documents,
+      hasImages: images.length > 0,
+    });
+    if (visionImages.length < images.length) {
+      systemPrompt += `\nOnly ${visionImages.length} of the ${images.length} attached images were sent because the vision model accepts at most ${visionImages.length} per request. Tell the user briefly that the remaining images could not be analyzed.`;
+    }
+
+    const history = all('SELECT * FROM messages WHERE chat_id = ? ORDER BY created_at ASC', [chat.id]).slice(-20);
+    const groqMessages = [{ role: 'system', content: systemPrompt }];
+
+    for (const m of history) {
+      if (m.id === userMessage.id && visionImages.length) {
+        // The user's question travels together with the photo to the vision model.
+        const parts = [{ type: 'text', text: m.content || 'Please look at the attached image and describe it in detail.' }];
+        for (const image of visionImages) {
+          parts.push({ type: 'image_url', image_url: { url: imageDataUrl(image) } });
+        }
+        groqMessages.push({ role: 'user', content: parts });
+      } else if (m.content) {
+        groqMessages.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content });
+      }
     }
     const controller = new AbortController();
     let clientGone = false;
