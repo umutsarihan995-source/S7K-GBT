@@ -142,6 +142,7 @@ export interface UseSpeechOptions {
     deviceUnsupported: string;
     deviceFailed: string;
     audioFailed: string;
+    audioBlocked: string;
     cloudFailed: string;
   };
 }

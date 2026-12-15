@@ -101,6 +101,14 @@ export default function ChatView({ chatId, projectId, initialPrompt, onPromptUse
   const speech = useSpeech({
     lang: app.uiLang,
     voice: app.user.voice || '',
+    rate,
+    messages: {
+      deviceUnsupported: t('voice.failDevice'),
+      deviceFailed: t('voice.failDevicePlay'),
+      audioFailed: t('voice.failAudio'),
+      audioBlocked: t('voice.blocked'),
+      cloudFailed: t('voice.failCloud'),
+    },
     onError: (message: string) => app.toast(message, 'error'),
   });
   const speakAloud = useCallback((text: string) => void speech.speak(text), [speech]);

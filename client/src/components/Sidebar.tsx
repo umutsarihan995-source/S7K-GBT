@@ -93,7 +93,7 @@ export default function Sidebar({ open, onClose, onSettings }: { open: boolean; 
             </button>
           ))}
           <button
-            className={`nav-item ${app.view === 'settings' ? 'active' : ''}`}
+            className="nav-item"
             onClick={() => {
               onSettings();
               onClose();
