@@ -18,8 +18,10 @@ import {
   groqDiagnostics,
   providerStatus,
   resolveGroqModel,
+  resolveVisionModel,
   speak,
   transcribeAudio,
+  ttsStatus,
 } from '../ai.js';
 
 const router = express.Router();
@@ -121,10 +123,25 @@ function musicSummary(gen, text) {
   return `${base}${gen.extended ? ` (extended from ${gen.segments} clips)` : ''}.`;
 }
 
+const MAX_VISION_IMAGE_BYTES = 20 * 1024 * 1024;
+const VISION_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+/**
+ * Base64 data URL for a stored photo. JPEG, PNG and WebP are sent as-is with the
+ * right MIME type. Oversized photos raise a clear error instead of being dropped,
+ * because dropping the image produced a reply that ignored the photo entirely.
+ */
 function imageDataUrl(file) {
   const buffer = fs.readFileSync(file.path);
-  if (buffer.length > 8 * 1024 * 1024) return null;
-  return `data:${file.mime || 'image/png'};base64,${buffer.toString('base64')}`;
+  if (buffer.length > MAX_VISION_IMAGE_BYTES) {
+    throw new AppError(
+      413,
+      'image_too_large',
+      `The photo "${file.name}" is ${(buffer.length / (1024 * 1024)).toFixed(1)} MB. Image analysis accepts photos up to 20 MB — please choose a smaller one.`,
+    );
+  }
+  const mime = VISION_IMAGE_MIMES.has(file.mime) ? file.mime : (file.mime || 'image/jpeg');
+  return `data:${mime};base64,${buffer.toString('base64')}`;
 }
 
 router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), async (req, res) => {
@@ -250,10 +267,10 @@ router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), asyn
 
     for (const m of history) {
       if (m.id === userMessage.id && images.length) {
+        // The user's question travels together with the photo to the vision model.
         const parts = [{ type: 'text', text: m.content || 'Please look at the attached image and describe it in detail.' }];
         for (const image of images) {
-          const dataUrl = imageDataUrl(image);
-          if (dataUrl) parts.push({ type: 'image_url', image_url: { url: dataUrl } });
+          parts.push({ type: 'image_url', image_url: { url: imageDataUrl(image) } });
         }
         groqMessages.push({ role: 'user', content: parts });
       } else if (m.content) {
@@ -261,7 +278,22 @@ router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), asyn
       }
     }
 
-    const model = await resolveGroqModel(images.length ? 'vision' : 'chat');
+    // A photo must only ever reach a vision-capable model. When this Groq account has
+    // none, fail with a clear message before streaming instead of sending the image
+    // to a text-only model (which answered without looking at it).
+    let model;
+    if (images.length) {
+      model = await resolveVisionModel();
+      if (!model) {
+        throw new AppError(
+          503,
+          'vision_model_missing',
+          'Photo analysis needs a vision-capable Groq model, but none is available for this account. Set GROQ_VISION_MODEL to a vision model such as meta-llama/llama-4-scout-17b-16e-instruct.',
+        );
+      }
+    } else {
+      model = await resolveGroqModel('chat');
+    }
     const controller = new AbortController();
     let clientGone = false;
     // Watch the response, not the request: Node emits 'close' on the request as
@@ -352,7 +384,12 @@ router.post('/chat', rateLimit({ key: 'chat', max: 60, windowMs: 60_000 }), asyn
 
 router.get('/diagnostics', async (req, res) => {
   res.json({
-    groq: { ...(await groqDiagnostics()), resolvedChatModel: await resolveGroqModel('chat') },
+    groq: {
+      ...(await groqDiagnostics()),
+      resolvedChatModel: await resolveGroqModel('chat'),
+      resolvedVisionModel: await resolveVisionModel(),
+    },
+    tts: ttsStatus(),
     music: await musicDiagnostics({ probe: req.query?.probe === '1' }),
     image: await imageDiagnostics({ probe: req.query?.probe === '1' || req.query?.probe === 'image' }),
     providers: providerStatus(),
@@ -373,13 +410,17 @@ router.post('/voice/transcribe', rateLimit({ key: 'stt', max: 40, windowMs: 60_0
 });
 
 router.post('/voice/tts', rateLimit({ key: 'tts', max: 60, windowMs: 60_000 }), async (req, res) => {
-  const text = String(req.body?.text || '').trim().slice(0, 4000);
+  const text = String(req.body?.text || '').trim().slice(0, 12_000);
   if (!text) return res.status(400).json({ error: 'empty_text', message: 'There is nothing to read aloud.' });
-  const audio = await speak(text, req.body?.voice);
-  res.setHeader('Content-Type', 'audio/wav');
+  const language = ['tr', 'de', 'en'].includes(String(req.body?.language)) ? String(req.body.language) : 'en';
+  const out = await speak(text, String(req.body?.voice || ''), language);
+  res.setHeader('Content-Type', out.mime);
   res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Content-Length', String(audio.length));
-  res.send(audio);
+  res.setHeader('X-TTS-Provider', out.provider);
+  res.setHeader('X-TTS-Model', out.model || '');
+  res.setHeader('X-TTS-Voice', out.voice || '');
+  res.setHeader('Content-Length', String(out.buffer.length));
+  res.send(out.buffer);
 });
 
 export default router;
