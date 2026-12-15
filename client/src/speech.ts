@@ -1,11 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { api } from './api';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api, type VoiceCatalog } from './api';
 
 export type SpeechState = 'idle' | 'loading' | 'playing' | 'paused';
+
+export const SPEECH_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
 
 export interface VoiceChoice {
   id: string;
   label: string;
+  tone?: string;
+  gender?: string;
+  provider: string;
+  languages: string[];
   engine: 'cloud' | 'device';
   lang: string;
 }
@@ -25,46 +31,120 @@ function stripForSpeech(text: string): string {
     .trim();
 }
 
-function deviceVoices(lang: UiLang): VoiceChoice[] {
+/** Split long text so device speech does not stop after the browser's short cutoff. */
+function chunkForDevice(text: string, maxLen = 220): string[] {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  if (clean.length <= maxLen) return [clean];
+  const sentences = clean.match(/[^.!?\u2026]+[.!?\u2026]+\s*|[^.!?\u2026]+$/g) || [clean];
+  const chunks: string[] = [];
+  let current = '';
+  for (const sentence of sentences) {
+    if ((current + sentence).length > maxLen && current) {
+      chunks.push(current.trim());
+      current = sentence;
+    } else {
+      current += sentence;
+    }
+  }
+  if (current.trim()) chunks.push(current.trim());
+  return chunks.filter(Boolean);
+}
+
+function deviceVoicesFor(lang: UiLang): VoiceChoice[] {
+  return [];
+}
+
+function getDeviceVoices(lang: UiLang): VoiceChoice[] {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
-  const prefix = lang;
-  return window.speechSynthesis
-    .getVoices()
-    .filter((voice) => voice.lang.toLowerCase().startsWith(prefix))
+  const all = window.speechSynthesis.getVoices();
+  return all
+    .filter((voice) => voice.lang.toLowerCase().startsWith(lang))
     .slice(0, 8)
     .map((voice) => ({
       id: `device:${voice.name}`,
       label: voice.name,
       engine: 'device' as const,
       lang: voice.lang,
+      provider: 'device',
+      languages: [lang],
     }));
 }
 
 /**
- * Reads assistant replies aloud with a natural cloud voice where available and the
- * device speech engine otherwise. Supports pause / resume / stop.
+ * One shared <audio> element that is unlocked by a user gesture. Chrome on Android
+ * blocks unmuted autoplay when playback is triggered later (after a reply streams),
+ * so unlocking once on a tap keeps real voice output working.
  */
-export function useSpeech(options: { lang: UiLang; voice: string; onError: (message: string) => void }) {
-  const { lang, voice, onError } = options;
+let sharedAudio: HTMLAudioElement | null = null;
+let audioUnlocked = false;
+const SPLIT_WAV = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
+
+export function primeSpeechUnlock(): void {
+  if (typeof window === 'undefined' || audioUnlocked) return;
+  try {
+    if (!sharedAudio) sharedAudio = new Audio();
+    sharedAudio.muted = true;
+    sharedAudio.src = SPLIT_WAV;
+    const played = sharedAudio.play();
+    if (played && typeof played.then === 'function') {
+      void played
+        .then(() => {
+          sharedAudio?.pause();
+          if (sharedAudio) sharedAudio.muted = false;
+          audioUnlocked = true;
+        })
+        .catch(() => undefined);
+    }
+  } catch {
+    /* ignore — retry on the next gesture */
+  }
+}
+
+function ensureAudio(): HTMLAudioElement {
+  if (!sharedAudio) sharedAudio = new Audio();
+  sharedAudio.muted = false;
+  return sharedAudio;
+}
+
+export interface UseSpeechOptions {
+  lang: UiLang;
+  voice: string;
+  rate: number;
+  onError: (message: string) => void;
+  messages: {
+    deviceUnsupported: string;
+    deviceFailed: string;
+    audioFailed: string;
+    cloudFailed: string;
+  };
+}
+
+/**
+ * Reads assistant replies aloud with a real neural voice (Gemini TTS / Groq PlayAI)
+ * or the device speech engine when explicitly chosen. Supports 0.75x–2x speed,
+ * pause, resume, stop and replay, and keeps long replies playing to the end.
+ */
+export function useSpeech(options: UseSpeechOptions) {
+  const { lang, voice, rate, onError, messages } = options;
   const [state, setState] = useState<SpeechState>('idle');
-  const [cloudVoices, setCloudVoices] = useState<VoiceChoice[]>([]);
+  const [catalog, setCatalog] = useState<VoiceCatalog | null>(null);
   const [devices, setDevices] = useState<VoiceChoice[]>([]);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
   const urlRef = useRef<string | null>(null);
   const utterRef = useRef<SpeechSynthesisUtterance | null>(null);
   const stopRequested = useRef(false);
+  const lastTextRef = useRef('');
+  const rateRef = useRef(rate);
+  rateRef.current = rate;
 
   useEffect(() => {
     let cancelled = false;
     api
       .voices()
-      .then((catalog) => {
-        if (cancelled || !catalog.available) return;
-        setCloudVoices(
-          catalog.voices.map((item) => ({ id: item.id, label: item.label, engine: 'cloud' as const, lang: 'en' })),
-        );
+      .then((data) => {
+        if (!cancelled) setCatalog(data);
       })
-      .catch(() => setCloudVoices([]));
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -72,18 +152,45 @@ export function useSpeech(options: { lang: UiLang; voice: string; onError: (mess
 
   useEffect(() => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    const refresh = () => setDevices(deviceVoices(lang));
+    const refresh = () => setDevices(getDeviceVoices(lang));
     refresh();
     window.speechSynthesis.addEventListener('voiceschanged', refresh);
     return () => window.speechSynthesis.removeEventListener('voiceschanged', refresh);
   }, [lang]);
 
+  const cloudVoices = useMemo<VoiceChoice[]>(() => {
+    if (!catalog?.available) return [];
+    return catalog.voices
+      .filter((item) => {
+        const langs = item.languages || ['en'];
+        return langs.includes(lang);
+      })
+      .map((item) => ({
+        id: item.id,
+        label: item.label,
+        tone: item.tone,
+        gender: item.gender,
+        provider: item.provider || catalog.provider,
+        languages: item.languages || ['en'],
+        engine: 'cloud' as const,
+        lang,
+      }));
+  }, [catalog, lang]);
+
+  const voices = useMemo(
+    () => [...cloudVoices, ...devices],
+    [cloudVoices, devices],
+  );
+
   const cleanup = useCallback(() => {
-    if (audioRef.current) {
-      audioRef.current.onended = null;
-      audioRef.current.onerror = null;
-      audioRef.current.pause();
-      audioRef.current = null;
+    if (sharedAudio) {
+      sharedAudio.onended = null;
+      sharedAudio.onerror = null;
+      try {
+        sharedAudio.pause();
+      } catch {
+        /* ignore */
+      }
     }
     if (urlRef.current) {
       URL.revokeObjectURL(urlRef.current);
@@ -99,87 +206,184 @@ export function useSpeech(options: { lang: UiLang; voice: string; onError: (mess
     setState('idle');
   }, [cleanup]);
 
+  const applyRate = useCallback(() => {
+    if (sharedAudio) {
+      try {
+        sharedAudio.playbackRate = rateRef.current;
+      } catch {
+        /* ignore */
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    applyRate();
+  }, [rate, applyRate]);
+
   const speakWithDevice = useCallback(
     (text: string) => {
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-        onError('Bu cihaz sesli okumayı desteklemiyor. Chrome veya Samsung Internet kullanabilirsin.');
+        onError(messages.deviceUnsupported);
         setState('idle');
         return;
       }
       const synth = window.speechSynthesis;
       synth.cancel();
-      const utterance = new SpeechSynthesisUtterance(text.slice(0, 3000));
       const locale = LOCALES[lang];
-      utterance.lang = locale;
       const wanted = voice.startsWith('device:') ? voice.slice(7) : '';
       const all = synth.getVoices();
       const match =
         all.find((item) => wanted && item.name === wanted) ||
         all.find((item) => item.lang.toLowerCase() === locale.toLowerCase()) ||
         all.find((item) => item.lang.toLowerCase().startsWith(lang));
-      if (match) utterance.voice = match;
-      utterance.rate = 1;
-      utterance.pitch = 1;
-      utterance.onend = () => {
+      const chunks = chunkForDevice(text);
+      if (!chunks.length) {
+        setState('idle');
+        return;
+      }
+      setState('playing');
+      let index = 0;
+      const speakNext = () => {
+        if (stopRequested.current || index >= chunks.length) {
+          if (!stopRequested.current) setState('idle');
+          return;
+        }
+        const utterance = new SpeechSynthesisUtterance(chunks[index]);
+        index += 1;
+        utterance.lang = locale;
+        if (match) utterance.voice = match;
+        utterance.rate = rateRef.current;
+        utterance.pitch = 1;
+        utterance.onend = () => speakNext();
+        utterance.onerror = (event) => {
+          if (event.error === 'interrupted' || event.error === 'canceled') return;
+          setState('idle');
+          onError(messages.deviceFailed);
+        };
+        utterRef.current = utterance;
+        synth.speak(utterance);
+      };
+      speakNext();
+    },
+    [lang, messages.deviceFailed, messages.deviceUnsupported, onError, voice],
+  );
+
+  const playCloud = useCallback(
+    async (text: string, voiceId: string) => {
+      const blob = await api.tts(text, voiceId, lang);
+      if (stopRequested.current) return;
+      if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+      const url = URL.createObjectURL(blob);
+      urlRef.current = url;
+      const audio = ensureAudio();
+      audio.onended = () => {
+        if (urlRef.current === url) {
+          URL.revokeObjectURL(url);
+          urlRef.current = null;
+        }
         if (!stopRequested.current) setState('idle');
       };
-      utterance.onerror = (event) => {
+      audio.onerror = () => {
         setState('idle');
-        if (event.error !== 'interrupted' && event.error !== 'canceled') {
-          onError('Sesli okuma başlatılamadı. Cihazın konuşma servisini kontrol et.');
-        }
+        onError(messages.audioFailed);
       };
-      utterRef.current = utterance;
-      setState('playing');
-      synth.speak(utterance);
+      audio.playbackRate = rateRef.current;
+      audio.src = url;
+      try {
+        await audio.play();
+      } catch (err) {
+        const name = (err as { name?: string } | null)?.name;
+        if (name === 'NotAllowedError') {
+          primeSpeechUnlock();
+          setState('idle');
+          onError(messages.audioBlocked);
+          return;
+        }
+        throw err;
+      }
+      if (!stopRequested.current) setState('playing');
     },
-    [lang, onError, voice],
+    [lang, messages.audioBlocked, messages.audioFailed, onError],
   );
+
+  const speakWithDeviceRef = useRef(speakWithDevice);
+  speakWithDeviceRef.current = speakWithDevice;
 
   const speak = useCallback(
     async (raw: string) => {
       const text = stripForSpeech(raw);
       if (!text) return;
+      lastTextRef.current = text;
       stopRequested.current = false;
       cleanup();
       setState('loading');
-      const wantsCloud = voice && !voice.startsWith('device:') && lang === 'en';
-      if (wantsCloud) {
-        try {
-          const blob = await api.tts(text.slice(0, 3500), voice, lang);
-          if (stopRequested.current) return;
-          const url = URL.createObjectURL(blob);
-          urlRef.current = url;
-          const audio = new Audio(url);
-          audioRef.current = audio;
-          audio.onended = () => {
-            setState('idle');
-            if (urlRef.current === url) {
-              URL.revokeObjectURL(url);
-              urlRef.current = null;
-            }
-            audioRef.current = null;
-          };
-          audio.onerror = () => {
-            setState('idle');
-            onError('Ses dosyası oynatılamadı.');
-          };
-          await audio.play();
-          setState('playing');
-          return;
-        } catch {
-          /* fall through to the device engine so the reply is still read aloud */
-        }
+
+      const usesDevice = !voice || voice.startsWith('device:');
+      if (usesDevice) {
+        speakWithDeviceRef.current(text);
+        return;
       }
-      if (stopRequested.current) return;
-      speakWithDevice(text);
+
+      try {
+        await playCloud(text.slice(0, 12000), voice);
+      } catch (err) {
+        if (stopRequested.current) return;
+        setState('idle');
+        const detail = err instanceof Error && err.message ? err.message : '';
+        onError(detail ? `${messages.cloudFailed} ${detail}` : messages.cloudFailed);
+      }
     },
-    [cleanup, lang, onError, speakWithDevice, voice],
+    [cleanup, messages.cloudFailed, onError, playCloud, voice],
+  );
+
+  /** Read the same reply again with the current voice and speed. */
+  const replay = useCallback(() => {
+    if (!lastTextRef.current) return;
+    void speak(lastTextRef.current);
+  }, [speak]);
+
+  /** Audition a voice with a short real sample from the provider. */
+  const preview = useCallback(
+    async (voiceId: string) => {
+      if (!voiceId || voiceId.startsWith('device:')) return;
+      stopRequested.current = false;
+      cleanup();
+      setState('loading');
+      try {
+        const blob = await api.previewVoice(voiceId, lang);
+        if (stopRequested.current) return;
+        if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+        const url = URL.createObjectURL(blob);
+        urlRef.current = url;
+        const audio = ensureAudio();
+        audio.onended = () => {
+          if (urlRef.current === url) {
+            URL.revokeObjectURL(url);
+            urlRef.current = null;
+          }
+          if (!stopRequested.current) setState('idle');
+        };
+        audio.onerror = () => {
+          setState('idle');
+          onError(messages.audioFailed);
+        };
+        audio.playbackRate = 1;
+        audio.src = url;
+        await audio.play();
+        if (!stopRequested.current) setState('playing');
+      } catch (err) {
+        if (stopRequested.current) return;
+        setState('idle');
+        const detail = err instanceof Error && err.message ? err.message : '';
+        onError(detail ? `${messages.cloudFailed} ${detail}` : messages.cloudFailed);
+      }
+    },
+    [cleanup, lang, messages.audioFailed, messages.cloudFailed, onError],
   );
 
   const pause = useCallback(() => {
-    if (audioRef.current && !audioRef.current.paused) {
-      audioRef.current.pause();
+    if (sharedAudio && !sharedAudio.paused && sharedAudio.src) {
+      sharedAudio.pause();
       setState('paused');
       return;
     }
@@ -190,8 +394,8 @@ export function useSpeech(options: { lang: UiLang; voice: string; onError: (mess
   }, []);
 
   const resume = useCallback(() => {
-    if (audioRef.current && audioRef.current.paused) {
-      void audioRef.current.play();
+    if (sharedAudio && sharedAudio.paused && sharedAudio.src) {
+      void sharedAudio.play();
       setState('playing');
       return;
     }
@@ -201,13 +405,32 @@ export function useSpeech(options: { lang: UiLang; voice: string; onError: (mess
     }
   }, []);
 
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && sharedAudio && state === 'playing') {
+        try {
+          sharedAudio.playbackRate = rateRef.current;
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [state]);
+
   useEffect(() => cleanup, [cleanup]);
 
   return {
     state,
     speaking: state === 'playing' || state === 'paused' || state === 'loading',
-    voices: [...cloudVoices, ...devices],
+    canReplay: Boolean(lastTextRef.current) && state === 'idle',
+    voices,
+    catalog,
+    cloudAvailable: Boolean(catalog?.available),
     speak,
+    replay,
+    preview,
     pause,
     resume,
     stop,
