@@ -148,7 +148,7 @@ export interface UseSpeechOptions {
 }
 
 /**
- * Reads assistant replies aloud with a real neural voice (Gemini TTS / Groq PlayAI)
+ * Reads assistant replies aloud with a real neural voice (Gemini TTS / Groq Orpheus)
  * or the device speech engine when explicitly chosen. Supports 0.75x–2x speed,
  * pause, resume, stop and replay, and keeps long replies playing to the end.
  */

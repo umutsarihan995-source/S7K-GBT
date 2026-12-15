@@ -705,7 +705,7 @@ export const dict: Record<UiLang, Record<string, string>> = {
   de: { ...de, ...extra.de },
 };
 
-export const VOICES = ['Fritz-PlayAI', 'Diana-PlayAI', 'Celeste-PlayAI', 'Arista-PlayAI', 'Mitch-PlayAI'];
+export const VOICES = ['troy', 'autumn', 'diana', 'hannah', 'austin', 'daniel'];
 
 export function detectBrowserLang(): UiLang {
   const raw = (typeof navigator !== 'undefined' ? navigator.language : 'en').toLowerCase();
