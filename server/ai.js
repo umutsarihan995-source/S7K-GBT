@@ -23,7 +23,7 @@ export function config() {
   return {
     groqKey: process.env.GROQ_API_KEY || '',
     chatModel: process.env.GROQ_CHAT_MODEL || 'llama-3.3-70b-versatile',
-    visionModel: process.env.GROQ_VISION_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct',
+    visionModel: process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b',
     sttModel: process.env.GROQ_STT_MODEL || 'whisper-large-v3-turbo',
     ttsModel: process.env.GROQ_TTS_MODEL || 'playai-tts',
     ttsVoice: process.env.GROQ_TTS_VOICE || 'Fritz-PlayAI',
@@ -126,10 +126,11 @@ async function groqFetch(path, init) {
 }
 
 const MODEL_CACHE_TTL = 5 * 60_000;
-let modelCache = { at: 0, ids: [] };
+let modelCache = { at: 0, models: [] };
 
-async function availableModelIds() {
-  if (modelCache.ids.length && Date.now() - modelCache.at < MODEL_CACHE_TTL) return modelCache.ids;
+/** Models this Groq account can actually use, with the input modalities Groq reports. */
+async function availableModels() {
+  if (modelCache.models.length && Date.now() - modelCache.at < MODEL_CACHE_TTL) return modelCache.models;
   const c = config();
   if (!c.groqKey) return [];
   try {
@@ -137,14 +138,29 @@ async function availableModelIds() {
       headers: { Authorization: `Bearer ${c.groqKey}` },
       signal: AbortSignal.timeout(10_000),
     });
-    if (!res.ok) return modelCache.ids;
+    if (!res.ok) return modelCache.models;
     const json = await res.json();
-    const ids = Array.isArray(json?.data) ? json.data.map((m) => m?.id).filter(Boolean) : [];
-    if (ids.length) modelCache = { at: Date.now(), ids };
-    return ids;
+    const models = Array.isArray(json?.data)
+      ? json.data
+          .filter((m) => m?.id)
+          .map((m) => ({
+            id: m.id,
+            inputs: Array.isArray(m.input_modalities)
+              ? m.input_modalities.map((v) => String(v).toLowerCase())
+              : Array.isArray(m.modalities)
+                ? m.modalities.map((v) => String(v).toLowerCase())
+                : [],
+          }))
+      : [];
+    if (models.length) modelCache = { at: Date.now(), models };
+    return models;
   } catch {
-    return modelCache.ids;
+    return modelCache.models;
   }
+}
+
+async function availableModelIds() {
+  return (await availableModels()).map((m) => m.id);
 }
 
 const CHAT_PREFERENCES = [
@@ -158,6 +174,8 @@ const CHAT_PREFERENCES = [
 ];
 
 const VISION_PREFERENCES = [
+  'qwen/qwen3.8-27b',
+  'meta-models/muse-spark-open',
   'meta-llama/llama-4-scout-17b-16e-instruct',
   'meta-llama/llama-4-maverick-17b-128e-instruct',
   'llama-3.2-90b-vision-preview',
@@ -181,11 +199,21 @@ export async function resolveGroqModel(kind = 'chat') {
   return usable.find((id) => pattern.test(id)) || usable[0] || configured;
 }
 
-const VISION_CAPABLE = /vision|scout|maverick|llama-4|llava|pixtral|qwen.*vl|internvl|gemma3|gpt-4o|gpt-4\.1|o4|gemini/i;
+const VISION_CAPABLE = /vision|scout|maverick|llama-4|llava|pixtral|qwen.*vl|qwen3\.8|qwen.*27b|internvl|muse-spark|gemma3|gpt-4o|gpt-4\.1|o4|gemini/i;
 
-/** True when the model id is known to accept image input. */
-export function supportsVision(modelId) {
+/** True when the model accepts image input either by Groq's reported modalities or known ids. */
+export function supportsVision(modelId, inputs) {
+  if (Array.isArray(inputs) && inputs.length) {
+    return inputs.some((v) => /image|vision/i.test(String(v)));
+  }
   return VISION_CAPABLE.test(String(modelId || ''));
+}
+
+/** How many photos one request may carry for this model (Groq's published limits). */
+export function maxImagesForModel(modelId) {
+  if (/qwen3\.8/i.test(String(modelId || ''))) return 3;
+  if (/muse-spark/i.test(String(modelId || ''))) return 5;
+  return 5;
 }
 
 /**
@@ -195,13 +223,16 @@ export function supportsVision(modelId) {
  */
 export async function resolveVisionModel() {
   const c = config();
-  const ids = await availableModelIds();
-  const ordered = [c.visionModel, ...VISION_PREFERENCES, ...ids.filter(supportsVision)];
+  const models = await availableModels();
+  const ids = models.map((m) => m.id);
+  const metaVision = models.filter((m) => supportsVision(m.id, m.inputs)).map((m) => m.id);
+  const accepts = (id) => supportsVision(id) || metaVision.includes(id);
+  const ordered = [c.visionModel, ...VISION_PREFERENCES, ...metaVision, ...ids.filter((id) => supportsVision(id))];
   const seen = new Set();
   for (const candidate of ordered) {
     if (!candidate || seen.has(candidate)) continue;
     seen.add(candidate);
-    if (!supportsVision(candidate)) continue;
+    if (!accepts(candidate)) continue;
     if (!ids.length || ids.includes(candidate)) return candidate;
   }
   return null;
@@ -237,19 +268,26 @@ export async function groqDiagnostics() {
 }
 
 export async function groqChatStream({ model, messages, signal, temperature = 0.7, maxTokens = 2048 }) {
+  const body = {
+    model,
+    messages,
+    stream: true,
+    temperature,
+    max_tokens: maxTokens,
+  };
+  // Qwen 3.8 defaults to a thinking mode; keep direct answers in instruct mode and
+  // hide reasoning tokens so only the visible answer reaches the chat stream.
+  if (/qwen3\.8/i.test(String(model || ''))) {
+    body.reasoning_effort = 'none';
+    body.reasoning_format = 'hidden';
+  }
   const res = await groqFetch('/chat/completions', {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${config().groqKey}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      model,
-      messages,
-      stream: true,
-      temperature,
-      max_tokens: maxTokens,
-    }),
+    body: JSON.stringify(body),
     signal,
   });
   if (!res.ok || !res.body) {
